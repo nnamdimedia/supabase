@@ -33,7 +33,6 @@ serve(async (req) => {
 
     const quote = await calculateBookingQuote(supabase, body);
 
-    // Check slot availability INCLUDING dynamic highway drive buffers
     const { data: isAvailable, error: availErr } = await supabase.rpc(
       "fn_check_slot_available",
       {
