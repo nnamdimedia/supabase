@@ -3,6 +3,13 @@ import { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 const STUDIO_ORIGIN = "2530 Spring Grove Ave, Cincinnati, OH 45214";
 const IRS_MILEAGE_CENTS = 76; // $0.76/mile round-trip beyond 25-mile local core
 
+export type PaymentRail =
+  | "card"
+  | "us_bank_account"
+  | "customer_balance"
+  | "vip_hold"
+  | "prepaid_hours";
+
 export interface QuoteInput {
   service_id: string;
   starts_at: string; // ISO 8601 timestamptz
@@ -13,20 +20,23 @@ export interface QuoteInput {
   addons?: Array<{ addon_id: string; quantity: number }>;
   contact_id?: string;
   prepaid_hours_to_apply?: number;
+  selected_rail?: PaymentRail;
   mode?: "checkout" | "vip_hold";
 }
 
 export interface CalculatedQuote {
   service: Record<string, unknown>;
   hours: number;
+  business_days_until_start: number;
   hourly_rate_cents: number;
   base_subtotal_cents: number;
   addons_breakdown: Array<{
-    addon_id: string;
+    addon_id: string | null;
     name: string;
     quantity: number;
     unit_price_cents: number;
     total_price_cents: number;
+    is_comped_perk?: boolean;
   }>;
   addons_total_cents: number;
   short_notice_rush_cents: number;
@@ -41,11 +51,36 @@ export interface CalculatedQuote {
     requires_custom_approval: boolean;
   };
   corporate_discount_cents: number;
+  ach_settlement_credit_cents: number;
+  ach_perk_label: string | null;
   prepaid_hours_used: number;
   prepaid_credit_cents: number;
   total_due_cents: number;
   deposit_due_cents: number;
   balance_due_cents: number;
+  payment_routing: {
+    tier: 1 | 2 | 3;
+    ach_eligible_by_lead_time: boolean;
+    allowed_rails: PaymentRail[];
+    recommended_rail: PaymentRail;
+  };
+}
+
+function countBusinessDaysUntil(targetDate: Date): number {
+  const cursor = new Date();
+  cursor.setHours(0, 0, 0, 0);
+  const end = new Date(targetDate);
+  end.setHours(0, 0, 0, 0);
+
+  if (end <= cursor) return 0;
+
+  let businessDays = 0;
+  while (cursor < end) {
+    cursor.setDate(cursor.getDate() + 1);
+    const day = cursor.getDay();
+    if (day !== 0 && day !== 6) businessDays++;
+  }
+  return businessDays;
 }
 
 async function computeGoogleRoute(destination: string): Promise<{
@@ -53,9 +88,7 @@ async function computeGoogleRoute(destination: string): Promise<{
   minutes: number;
 }> {
   const apiKey = Deno.env.get("GOOGLE_MAPS_API_KEY");
-  if (!apiKey) {
-    throw new Error("Missing GOOGLE_MAPS_API_KEY secret");
-  }
+  if (!apiKey) throw new Error("Missing GOOGLE_MAPS_API_KEY secret");
 
   const res = await fetch("https://routes.googleapis.com/directions/v2:computeRoutes", {
     method: "POST",
@@ -73,8 +106,7 @@ async function computeGoogleRoute(destination: string): Promise<{
   });
 
   if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Google Routes API error: ${errText}`);
+    throw new Error(`Google Routes API error: ${await res.text()}`);
   }
 
   const data = await res.json();
@@ -85,16 +117,14 @@ async function computeGoogleRoute(destination: string): Promise<{
 
   const miles = Number(((route.distanceMeters ?? 0) / 1609.344).toFixed(2));
   const seconds = parseInt(String(route.duration ?? "0s").replace("s", ""), 10) || 0;
-  const minutes = Math.ceil(seconds / 60);
-
-  return { miles, minutes };
+  return { miles, minutes: Math.ceil(seconds / 60) };
 }
 
 export async function calculateBookingQuote(
   supabase: SupabaseClient,
   input: QuoteInput
 ): Promise<CalculatedQuote> {
-  // 1. Fetch service & resource
+  // 1. Fetch active service & primary resource
   const { data: service, error: svcErr } = await supabase
     .from("services")
     .select("*, resources(*)")
@@ -107,12 +137,13 @@ export async function calculateBookingQuote(
   const start = new Date(input.starts_at);
   const end = new Date(input.ends_at);
   const hours = (end.getTime() - start.getTime()) / 3_600_000;
+  const businessDaysUntilStart = countBusinessDaysUntil(start);
 
   if (hours <= 0 || hours * 60 < service.min_duration_mins) {
     throw new Error(`Minimum booking duration is ${service.min_duration_mins} minutes`);
   }
 
-  // 2. Resolve hourly tier (FD Photo Studio-style bulk discounts)
+  // 2. Resolve hourly tier (FD-style bulk discounts)
   const { data: tiers } = await supabase
     .from("pricing_tiers")
     .select("*")
@@ -128,7 +159,7 @@ export async function calculateBookingQuote(
     ? Math.round(hourlyRateCents * hours)
     : service.base_rate_cents;
 
-  // 3. Calculate add-ons (supports flat, per-hour, percentage, and floor+percentage rules)
+  // 3. Calculate paid add-ons
   const addonsBreakdown: CalculatedQuote["addons_breakdown"] = [];
   let addonsTotalCents = 0;
 
@@ -153,10 +184,8 @@ export async function calculateBookingQuote(
           : 0;
 
       if (addon.price_cents > 0 && pctAmount > 0) {
-        // e.g., Culled Proof Archive: GREATEST($500, 100% of base package)
         unitPrice = Math.max(addon.price_cents, pctAmount);
       } else if (pctAmount > 0) {
-        // e.g., Rush Delivery (+30% or +50% of base package)
         unitPrice = pctAmount;
       } else if (addon.per_hour) {
         unitPrice = Math.round(addon.price_cents * hours);
@@ -174,14 +203,14 @@ export async function calculateBookingQuote(
     }
   }
 
-  // 4. Contractual Deviations Rule: +40% Rush Fee if awarded within 5 days (120 hours)
+  // 4. Contractual Deviations Rule: +40% Rush Fee if booked within 5 days (120 hours)
   const hoursUntilStart = (start.getTime() - Date.now()) / 3_600_000;
   const shortNoticeRushCents =
     service.brand === "nmc" && hoursUntilStart > 0 && hoursUntilStart <= 120
       ? Math.round((baseSubtotalCents + addonsTotalCents) * 0.40)
       : 0;
 
-  // 5. 5-Zone Travel Logistics & Opportunity-Cost Buffer Expansion
+  // 5. 5-Zone Travel Logistics & Highway Buffer Expansion
   const baseBufBefore = service.resources?.default_buffer_before_mins ?? 0;
   const baseBufAfter = service.resources?.default_buffer_after_mins ?? 30;
 
@@ -205,7 +234,6 @@ export async function calculateBookingQuote(
     const extraRtMiles = Math.max(0, (miles - 25) * 2);
     const mileageCents = Math.round(extraRtMiles * IRS_MILEAGE_CENTS);
 
-    // Check early call (< 7:30 AM) or late wrap (> 8:30 PM) in Cincinnati local time
     const localHour = Number(
       new Intl.DateTimeFormat("en-US", {
         timeZone: "America/New_York",
@@ -238,7 +266,7 @@ export async function calculateBookingQuote(
         zone: 1,
         distance_miles: miles,
         duration_mins: minutes,
-        fee_cents: 25000 + mileageCents, // $250 Half-Day + mileage
+        fee_cents: 25000 + mileageCents,
         buffer_before_mins: baseBufBefore + minutes + 30,
         buffer_after_mins: baseBufAfter + minutes + 30,
         requires_overnight_hotel: false,
@@ -249,7 +277,7 @@ export async function calculateBookingQuote(
         zone: 2,
         distance_miles: miles,
         duration_mins: minutes,
-        fee_cents: 50000 + mileageCents, // $500 Full-Day + mileage
+        fee_cents: 50000 + mileageCents,
         buffer_before_mins: baseBufBefore + minutes + 30,
         buffer_after_mins: baseBufAfter + minutes + 30,
         requires_overnight_hotel: earlyOrLate,
@@ -260,19 +288,18 @@ export async function calculateBookingQuote(
         zone: 3,
         distance_miles: miles,
         duration_mins: minutes,
-        fee_cents: 75000 + mileageCents, // $750 Overland + mileage (hotel/per diem billed separately)
+        fee_cents: 75000 + mileageCents,
         buffer_before_mins: baseBufBefore + minutes + 45,
         buffer_after_mins: baseBufAfter + minutes + 45,
         requires_overnight_hotel: true,
         requires_custom_approval: true,
       };
     } else {
-      // Zone 4 (300+ mi — NYC, LA, Miami): Gated Quadrant AB Flat Logistics Buyout
       travel = {
         zone: 4,
         distance_miles: miles,
         duration_mins: minutes,
-        fee_cents: 145000, // $1,450 base buyout
+        fee_cents: 145000,
         buffer_before_mins: baseBufBefore + 240,
         buffer_after_mins: baseBufAfter + 240,
         requires_overnight_hotel: true,
@@ -284,7 +311,7 @@ export async function calculateBookingQuote(
   const grossSubtotalCents =
     baseSubtotalCents + addonsTotalCents + shortNoticeRushCents + travel.fee_cents;
 
-  // 6. Corporate Discount & Prepaid Member Hours (if contact_id provided)
+  // 6. Corporate Discount & Prepaid Member Hours
   let corporateDiscountCents = 0;
   let waiveDeposit = false;
   let netTermsDays = 0;
@@ -334,31 +361,102 @@ export async function calculateBookingQuote(
     }
   }
 
-  const totalDueCents = Math.max(
+  const preIncentiveTotalCents = Math.max(
     0,
     grossSubtotalCents - corporateDiscountCents - prepaidCreditCents
   );
 
-  // 7. Upfront Deposit Policy (50% NMC Retainer | 2-Hr Min Nfinity | $0 VIP Hold/Net Terms)
-  let depositDueCents = 0;
+  // 7. Compute Preliminary Deposit to Determine High-Pass Routing Tier
+  let preliminaryDepositCents = 0;
   if (
     input.mode === "vip_hold" ||
-    totalDueCents === 0 ||
+    preIncentiveTotalCents === 0 ||
     waiveDeposit ||
     netTermsDays > 0
   ) {
-    depositDueCents = 0;
+    preliminaryDepositCents = 0;
   } else if (service.deposit_rule === "two_hour_min") {
-    depositDueCents = Math.min(totalDueCents, hourlyRateCents * 2);
+    preliminaryDepositCents = Math.min(preIncentiveTotalCents, hourlyRateCents * 2);
   } else if (service.deposit_rule === "percent_retainer") {
-    depositDueCents = Math.round(totalDueCents * (Number(service.deposit_percent) / 100));
+    preliminaryDepositCents = Math.round(
+      preIncentiveTotalCents * (Number(service.deposit_percent) / 100)
+    );
   } else {
-    depositDueCents = totalDueCents;
+    preliminaryDepositCents = preIncentiveTotalCents;
   }
+
+  // 8. 3-Tier High-Pass Routing Matrix + 7-Business-Day ACH Clearance Gate
+  const achEligibleByLeadTime = businessDaysUntilStart >= 7;
+  let tier: 1 | 2 | 3 = 1;
+  let allowedRails: PaymentRail[] = [];
+  let recommendedRail: PaymentRail = "card";
+
+  if (preliminaryDepositCents === 0) {
+    allowedRails = [input.mode === "vip_hold" ? "vip_hold" : "prepaid_hours"];
+    recommendedRail = allowedRails[0];
+  } else if (preliminaryDepositCents < 100000) {
+    // Tier 1 (< $1,000 upfront): High-velocity cards/wallets; optional ACH if >= 7 business days
+    tier = 1;
+    allowedRails = achEligibleByLeadTime ? ["card", "us_bank_account"] : ["card"];
+    recommendedRail = "card";
+  } else if (preliminaryDepositCents < 500000) {
+    // Tier 2 ($1,000 - $4,999 upfront): High-Pass Crossover -> ACH Primary if >= 7 business days
+    tier = 2;
+    allowedRails = achEligibleByLeadTime ? ["us_bank_account", "card"] : ["card"];
+    recommendedRail = achEligibleByLeadTime ? "us_bank_account" : "card";
+  } else {
+    // Tier 3 ($5,000+ upfront): Enterprise / Bespoke Gate -> Cards disabled; ACH or Fedwire only
+    tier = 3;
+    allowedRails = achEligibleByLeadTime
+      ? ["us_bank_account", "customer_balance"]
+      : ["customer_balance"];
+    recommendedRail = achEligibleByLeadTime ? "us_bank_account" : "customer_balance";
+  }
+
+  // 9. Determine Eligible ACH Incentive (Zero-COGS Perk or Capped $150 Settlement Credit)
+  let achPerkLabel: string | null = null;
+  let achSettlementCreditCents = 0;
+
+  if (preliminaryDepositCents >= 500000) {
+    achPerkLabel = "Direct Bank Settlement Credit (-$150.00)";
+    if (input.selected_rail === "us_bank_account") {
+      achSettlementCreditCents = 15000;
+    }
+  } else if (
+    service.brand === "nmc" &&
+    service.quadrant === "AB" &&
+    baseSubtotalCents >= 260000
+  ) {
+    achPerkLabel = "Complimentary Priority 48-Hour Expedited First-Look Gallery ($780+ Value)";
+  } else if (service.brand === "nmc" && baseSubtotalCents >= 160000) {
+    achPerkLabel = "Complimentary 300 DPI High-Definition Master Print Files ($350 Value)";
+  } else if (service.brand === "nfinity" && hours >= 8) {
+    achPerkLabel = "Complimentary Studio Lighting Tier Upgrade ($120 Value)";
+  }
+
+  // Append $0.00 comped perk line item when client selects ACH
+  if (
+    input.selected_rail === "us_bank_account" &&
+    achPerkLabel &&
+    achSettlementCreditCents === 0
+  ) {
+    addonsBreakdown.push({
+      addon_id: null,
+      name: `ACH Incentive: ${achPerkLabel}`,
+      quantity: 1,
+      unit_price_cents: 0,
+      total_price_cents: 0,
+      is_comped_perk: true,
+    });
+  }
+
+  const totalDueCents = Math.max(0, preIncentiveTotalCents - achSettlementCreditCents);
+  const depositDueCents = Math.max(0, preliminaryDepositCents - achSettlementCreditCents);
 
   return {
     service,
     hours,
+    business_days_until_start: businessDaysUntilStart,
     hourly_rate_cents: hourlyRateCents,
     base_subtotal_cents: baseSubtotalCents,
     addons_breakdown: addonsBreakdown,
@@ -366,10 +464,18 @@ export async function calculateBookingQuote(
     short_notice_rush_cents: shortNoticeRushCents,
     travel,
     corporate_discount_cents: corporateDiscountCents,
+    ach_settlement_credit_cents: achSettlementCreditCents,
+    ach_perk_label: achPerkLabel,
     prepaid_hours_used: prepaidHoursUsed,
     prepaid_credit_cents: prepaidCreditCents,
     total_due_cents: totalDueCents,
     deposit_due_cents: depositDueCents,
     balance_due_cents: Math.max(0, totalDueCents - depositDueCents),
+    payment_routing: {
+      tier,
+      ach_eligible_by_lead_time: achEligibleByLeadTime,
+      allowed_rails: allowedRails,
+      recommended_rail: recommendedRail,
+    },
   };
 }
