@@ -18,7 +18,7 @@ jobs:
         working-directory: repo
     env:
       SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
-      SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+      SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
       PROJECT_REF: vpqglsjocmqrsgsmetip
 
     steps:
@@ -33,7 +33,7 @@ jobs:
       - name: Push database migrations
         run: |
           if [ -d "supabase/migrations" ]; then
-            supabase db push --remote="$PROJECT_REF" --yes
+            supabase db push --remote="$SUPABASE_DB_URL" --yes
           else
             echo "No supabase/migrations directory found; skipping."
           fi
