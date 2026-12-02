@@ -1,6 +1,6 @@
 import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { getGoogleAccessToken, toBase64Url } from "./google-auth.ts";
+import { getGoogleAccessToken, toBase64Url } from "../_shared/google-auth.ts";
 
 const STUDIO_ADDRESS = "2530 Spring Grove Ave, Cincinnati, OH 45214";
 
