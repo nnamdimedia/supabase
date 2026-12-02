@@ -23,20 +23,15 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Supabase CLI
-        uses: supabase/setup-cli@v1
-        with:
-          version: latest
-
-      - name: Link Supabase project
-        run: supabase link --project-ref "$PROJECT_REF" --password "$SUPABASE_DB_PASSWORD"
+        uses: supabase/setup-cli@v3
 
       - name: Push database migrations
         run: |
           if [ -d "supabase/migrations" ]; then
-            supabase db push
+            supabase db push --remote="$PROJECT_REF" --yes
           else
             echo "No supabase/migrations directory found; skipping."
           fi
 
       - name: Deploy all Edge Functions (--no-verify-jwt)
-        run: supabase functions deploy --project-ref "$PROJECT_REF" --no-verify-jwt
+        run: supabase functions deploy --remote="$PROJECT_REF" --no-verify-jwt --yes
