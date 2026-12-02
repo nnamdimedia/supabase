@@ -190,7 +190,7 @@ serve(async (req) => {
         *,
         services(name, brand, quadrant),
         resources(name, google_calendar_id),
-        platform_contacts(email, full_name, phone),
+        platform_contacts!contact_id(email, full_name, phone),
         booking_addons(quantity, total_price_cents, addons(name))
       `)
       .eq("id", record.id)
