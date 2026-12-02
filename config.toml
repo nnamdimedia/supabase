@@ -1,0 +1,14 @@
+[functions.calculate-booking-quote]
+verify_jwt = false
+
+[functions.create-checkout-session]
+verify_jwt = false
+
+[functions.payment-webhooks]
+verify_jwt = false
+
+[functions.sync-booking-communications]
+verify_jwt = false
+
+[functions.gcal-inbound-sync]
+verify_jwt = false
