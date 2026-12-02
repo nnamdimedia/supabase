@@ -4,6 +4,13 @@ import { getGoogleAccessToken, toBase64Url } from "../_shared/google-auth.ts";
 
 const STUDIO_ADDRESS = "2530 Spring Grove Ave, Cincinnati, OH 45214";
 
+interface LinkedCalendarEvent {
+  resource_id: string;
+  resource_name: string;
+  google_calendar_id: string;
+  event_id: string;
+}
+
 function formatUsd(cents: number): string {
   return `$${(cents / 100).toLocaleString("en-US", {
     minimumFractionDigits: 2,
@@ -183,7 +190,7 @@ serve(async (req) => {
       return new Response(JSON.stringify({ skipped: "No outbound transition" }), { status: 200 });
     }
 
-    // Load full booking context (service, resource, contact, add-ons)
+    // Load full booking context (service, primary resource, contact, add-ons)
     const { data: booking, error: bkErr } = await supabase
       .from("bookings")
       .select(`
@@ -199,7 +206,8 @@ serve(async (req) => {
     if (bkErr || !booking) throw bkErr ?? new Error("Booking not found");
 
     const accessToken = await getGoogleAccessToken();
-    const calendarId = encodeURIComponent(booking.resources?.google_calendar_id || "primary");
+    const primaryCalRaw = booking.resources?.google_calendar_id || "primary";
+    const calendarId = encodeURIComponent(primaryCalRaw);
     const isNfinity = booking.services?.brand === "nfinity";
     const locationLine =
       booking.location_mode === "on_location" && booking.location_address
@@ -214,7 +222,7 @@ serve(async (req) => {
       const prefix = isVipHold ? "[24H VIP HOLD]" : "[CONFIRMED]";
       const eventSummary = `${prefix} ${booking.services?.name} — ${booking.platform_contacts?.full_name} (${booking.booking_number})`;
 
-      // 1. Create Client-Facing Session Event on Google Calendar
+      // 1. Create Client-Facing Session Event on Primary Google Calendar
       const eventRes = await fetch(
         `https://www.googleapis.com/calendar/v3/calendars/${calendarId}/events?sendUpdates=all`,
         {
@@ -258,16 +266,16 @@ serve(async (req) => {
         throw new Error(`Google Calendar create event failed: ${JSON.stringify(createdEvent)}`);
       }
 
-      // 2. If On-Location Shoot, Block Round-Trip Transit Buffer Privately on Calendar
+      // 2. If On-Location Shoot, Block Round-Trip Transit Buffer Privately on Primary Calendar
       let bufferEventId: string | null = null;
-      if (booking.location_mode === "on_location" && booking.travel_duration_mins > 0) {
-        const bufStart = new Date(
-          new Date(booking.starts_at).getTime() - booking.buffer_before_mins * 60_000
-        ).toISOString();
-        const bufEnd = new Date(
-          new Date(booking.ends_at).getTime() + booking.buffer_after_mins * 60_000
-        ).toISOString();
+      const bufferedStart = new Date(
+        new Date(booking.starts_at).getTime() - (booking.buffer_before_mins ?? 0) * 60_000
+      ).toISOString();
+      const bufferedEnd = new Date(
+        new Date(booking.ends_at).getTime() + (booking.buffer_after_mins ?? 0) * 60_000
+      ).toISOString();
 
+      if (booking.location_mode === "on_location" && booking.travel_duration_mins > 0) {
         const bufRes = await fetch(
           `https://www.googleapis.com/calendar/v3/calendars/${calendarId}/events?sendUpdates=none`,
           {
@@ -278,8 +286,8 @@ serve(async (req) => {
             },
             body: JSON.stringify({
               summary: `[TRANSIT & SETUP BUFFER] ${booking.booking_number} (Zone ${booking.travel_zone} • ${booking.travel_distance_miles} mi)`,
-              start: { dateTime: bufStart, timeZone: "America/New_York" },
-              end: { dateTime: bufEnd, timeZone: "America/New_York" },
+              start: { dateTime: bufferedStart, timeZone: "America/New_York" },
+              end: { dateTime: bufferedEnd, timeZone: "America/New_York" },
               transparency: "opaque",
               visibility: "private",
               extendedProperties: {
@@ -291,6 +299,71 @@ serve(async (req) => {
         if (bufRes.ok) {
           const bufData = await bufRes.json();
           bufferEventId = bufData.id;
+        }
+      }
+
+      // 2b. Mirror Opaque Block onto All Active Linked Resource Calendars (resource_dependencies)
+      const linkedCalendarEvents: LinkedCalendarEvent[] = [];
+      const { data: deps } = await supabase
+        .from("resource_dependencies")
+        .select("target_resource_id")
+        .eq("source_resource_id", booking.primary_resource_id)
+        .eq("is_active", true);
+
+      const targetIds = (deps ?? [])
+        .map((d: { target_resource_id: string }) => d.target_resource_id)
+        .filter((id: string) => id && id !== booking.primary_resource_id);
+
+      if (targetIds.length > 0) {
+        const { data: linkedResources } = await supabase
+          .from("resources")
+          .select("id, name, google_calendar_id")
+          .in("id", targetIds)
+          .eq("is_active", true);
+
+        for (const res of linkedResources ?? []) {
+          if (!res.google_calendar_id || res.google_calendar_id === primaryCalRaw) continue;
+
+          const linkedRes = await fetch(
+            `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(res.google_calendar_id)}/events?sendUpdates=none`,
+            {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                summary: `${prefix} [LINKED BLOCK] ${booking.services?.name} — ${booking.platform_contacts?.full_name} (${booking.booking_number})`,
+                location: locationLine,
+                description: [
+                  `Linked Resource Hold (${booking.resources?.name ?? "Primary"} → ${res.name})`,
+                  `Booking Reference: ${booking.booking_number}`,
+                  `Client: ${booking.platform_contacts?.full_name} (${booking.platform_contacts?.email})`,
+                  `Includes setup/teardown buffers (${booking.buffer_before_mins ?? 0}m before / ${booking.buffer_after_mins ?? 0}m after).`,
+                ].join("\n"),
+                start: { dateTime: bufferedStart, timeZone: "America/New_York" },
+                end: { dateTime: bufferedEnd, timeZone: "America/New_York" },
+                transparency: "opaque",
+                extendedProperties: {
+                  private: {
+                    nmc_booking_id: booking.id,
+                    nmc_booking_number: booking.booking_number,
+                    nmc_is_linked_block: "true",
+                  },
+                },
+              }),
+            }
+          );
+
+          if (linkedRes.ok) {
+            const linkedData = await linkedRes.json();
+            linkedCalendarEvents.push({
+              resource_id: res.id,
+              resource_name: res.name,
+              google_calendar_id: res.google_calendar_id,
+              event_id: linkedData.id,
+            });
+          }
         }
       }
 
@@ -330,25 +403,41 @@ serve(async (req) => {
         html
       );
 
-      // 4. Stamp Idempotency & Calendar Event IDs
+      // 4. Stamp Idempotency, Primary Event IDs & Linked Calendar Event IDs
       await supabase
         .from("bookings")
         .update({
           google_calendar_event_id: createdEvent.id,
           google_buffer_event_id: bufferEventId,
           confirmation_email_sent_at: new Date().toISOString(),
+          metadata: {
+            ...(booking.metadata ?? {}),
+            linked_calendar_events: linkedCalendarEvents,
+          },
         })
         .eq("id", booking.id);
     }
 
     // ========================================================================
-    // BRANCH B: BOOKING CANCELLED -> REMOVE CALENDAR EVENTS & NOTIFY CLIENT
+    // BRANCH B: BOOKING CANCELLED -> REMOVE PRIMARY + LINKED CALENDAR EVENTS
     // ========================================================================
     if (isCancellation) {
       for (const evtId of [booking.google_calendar_event_id, booking.google_buffer_event_id]) {
         if (!evtId) continue;
         await fetch(
           `https://www.googleapis.com/calendar/v3/calendars/${calendarId}/events/${encodeURIComponent(evtId)}?sendUpdates=all`,
+          {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${accessToken}` },
+          }
+        );
+      }
+
+      const linkedEvents: LinkedCalendarEvent[] = booking.metadata?.linked_calendar_events ?? [];
+      for (const linked of linkedEvents) {
+        if (!linked.google_calendar_id || !linked.event_id) continue;
+        await fetch(
+          `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(linked.google_calendar_id)}/events/${encodeURIComponent(linked.event_id)}?sendUpdates=none`,
           {
             method: "DELETE",
             headers: { Authorization: `Bearer ${accessToken}` },
