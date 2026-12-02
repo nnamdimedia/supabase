@@ -31,6 +31,25 @@ function formatCincyDateTime(iso: string): string {
   }).format(new Date(iso));
 }
 
+async function deleteGoogleCalendarEvent(
+  accessToken: string,
+  calendarIdRaw: string,
+  eventId: string,
+  sendUpdates: "all" | "none" = "none"
+) {
+  const res = await fetch(
+    `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarIdRaw)}/events/${encodeURIComponent(eventId)}?sendUpdates=${sendUpdates}`,
+    {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${accessToken}` },
+    }
+  );
+  // 204 No Content = deleted; 404/410 = already deleted
+  if (!res.ok && res.status !== 404 && res.status !== 410) {
+    throw new Error(`Google Calendar delete failed (${res.status}): ${await res.text()}`);
+  }
+}
+
 function buildConfirmationHtml(params: {
   isNfinity: boolean;
   isVipHold: boolean;
@@ -165,17 +184,60 @@ async function sendGmailHtml(
 serve(async (req) => {
   try {
     const payload = await req.json();
+    const eventType = payload.type;
     const record = payload.record;
     const oldRecord = payload.old_record;
-
-    if (!record) {
-      return new Response(JSON.stringify({ ignored: true }), { status: 200 });
-    }
 
     const supabase = createClient(
       Deno.env.get("SUPABASE_URL")!,
       Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
     );
+
+    // ========================================================================
+    // BRANCH 0: ROW DELETED -> SILENTLY PURGE ALL GOOGLE CALENDAR EVENTS
+    // ========================================================================
+    if (eventType === "DELETE" && oldRecord) {
+      const linkedEvents: LinkedCalendarEvent[] = oldRecord.metadata?.linked_calendar_events ?? [];
+      const hasEvents =
+        Boolean(oldRecord.google_calendar_event_id) ||
+        Boolean(oldRecord.google_buffer_event_id) ||
+        linkedEvents.length > 0;
+
+      if (!hasEvents) {
+        return new Response(JSON.stringify({ skipped: "Deleted booking had no calendar events" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      const { data: primaryRes } = await supabase
+        .from("resources")
+        .select("google_calendar_id")
+        .eq("id", oldRecord.primary_resource_id)
+        .maybeSingle();
+
+      const primaryCalRaw = primaryRes?.google_calendar_id || "primary";
+      const accessToken = await getGoogleAccessToken();
+
+      for (const evtId of [oldRecord.google_calendar_event_id, oldRecord.google_buffer_event_id]) {
+        if (!evtId) continue;
+        await deleteGoogleCalendarEvent(accessToken, primaryCalRaw, evtId, "none");
+      }
+
+      for (const linked of linkedEvents) {
+        if (!linked.google_calendar_id || !linked.event_id) continue;
+        await deleteGoogleCalendarEvent(accessToken, linked.google_calendar_id, linked.event_id, "none");
+      }
+
+      return new Response(JSON.stringify({ ok: true, cleaned_deleted_booking: oldRecord.booking_number }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    if (!record) {
+      return new Response(JSON.stringify({ ignored: true }), { status: 200 });
+    }
 
     const isConfirmOrHold =
       (record.status === "confirmed" || record.status === "vip_hold") &&
@@ -424,25 +486,13 @@ serve(async (req) => {
     if (isCancellation) {
       for (const evtId of [booking.google_calendar_event_id, booking.google_buffer_event_id]) {
         if (!evtId) continue;
-        await fetch(
-          `https://www.googleapis.com/calendar/v3/calendars/${calendarId}/events/${encodeURIComponent(evtId)}?sendUpdates=all`,
-          {
-            method: "DELETE",
-            headers: { Authorization: `Bearer ${accessToken}` },
-          }
-        );
+        await deleteGoogleCalendarEvent(accessToken, primaryCalRaw, evtId, "all");
       }
 
       const linkedEvents: LinkedCalendarEvent[] = booking.metadata?.linked_calendar_events ?? [];
       for (const linked of linkedEvents) {
         if (!linked.google_calendar_id || !linked.event_id) continue;
-        await fetch(
-          `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(linked.google_calendar_id)}/events/${encodeURIComponent(linked.event_id)}?sendUpdates=none`,
-          {
-            method: "DELETE",
-            headers: { Authorization: `Bearer ${accessToken}` },
-          }
-        );
+        await deleteGoogleCalendarEvent(accessToken, linked.google_calendar_id, linked.event_id, "none");
       }
 
       await sendGmailHtml(
