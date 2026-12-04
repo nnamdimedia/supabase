@@ -4,14 +4,15 @@ import { getGoogleAccessToken } from "../_shared/google-auth.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-const ADMIN_CALENDAR_EMAIL = Deno.env.get("ADMIN_CALENDAR_EMAIL") || "dm@charlesnnamdi.com";
-const DEFAULT_TIMEZONE = "America/New_York";
+const DEFAULT_TIMEZONE = Deno.env.get("DEFAULT_TIMEZONE") || "America/New_York";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
     "authorization, x-client-info, apikey, content-type, x-goog-channel-id, x-goog-resource-state, x-goog-resource-id",
 };
+
+type HoldVisualState = "review" | "locked" | "maybe" | "no" | "conflict";
 
 interface GoogleEvent {
   id: string;
@@ -45,6 +46,68 @@ interface MirroredCalendarRef {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Resolves the primary reviewer calendar (e.g., dm@charlesnnamdi.com) from the Nnamdi Media resource row
+function resolveAdminCalendarId(allResources: ResourceRow[]): string {
+  const familyOwner = allResources.find(
+    (r) =>
+      Array.isArray(r.metadata?.family_calendars) &&
+      (r.metadata!.family_calendars as unknown[]).length > 0 &&
+      Boolean(r.google_calendar_id),
+  );
+  if (familyOwner?.google_calendar_id) {
+    return familyOwner.google_calendar_id;
+  }
+
+  const directUserCal = allResources.find(
+    (r) => r.google_calendar_id && !r.google_calendar_id.endsWith("@group.calendar.google.com"),
+  );
+  if (directUserCal?.google_calendar_id) {
+    return directUserCal.google_calendar_id;
+  }
+
+  return Deno.env.get("GOOGLE_SENDER_EMAIL") || "dm@charlesnnamdi.com";
+}
+
+function stripWorkflowPrefix(raw?: string): string {
+  return (raw || "Family Calendar Event")
+    .replace(
+      /^\[(\?|!|0|X|REVIEW HOLD|LOCKED|MAYBE|MAYBE - FAMILY|FAMILY HOLD|CONFLICT - CLIENT BOOKED)\]\s*/i,
+      "",
+    )
+    .trim();
+}
+
+function formatStateSummary(state: HoldVisualState, cleanTitle: string): string {
+  switch (state) {
+    case "review":
+      return `[?] ${cleanTitle}`;
+    case "locked":
+      return `[!] ${cleanTitle}`;
+    case "maybe":
+      return `[0] ${cleanTitle}`;
+    case "no":
+      return `[X] ${cleanTitle}`;
+    case "conflict":
+      return `[CONFLICT - CLIENT BOOKED] ${cleanTitle}`;
+  }
+}
+
+function stateFromReviewStatus(reviewStatus?: string | null): HoldVisualState {
+  switch (reviewStatus) {
+    case "sanctioned":
+      return "locked";
+    case "manual_released_maybe":
+    case "auto_released_maybe":
+      return "maybe";
+    case "released":
+      return "no";
+    case "conflict_client_booked":
+      return "conflict";
+    default:
+      return "review";
+  }
+}
+
 function normalizeTimeZone(rawTz?: string): string {
   if (!rawTz) return DEFAULT_TIMEZONE;
   try {
@@ -55,7 +118,20 @@ function normalizeTimeZone(rawTz?: string): string {
   }
 }
 
-// Schedules a Google Calendar mobile popup reminder ~60 seconds from now (max API offset = 40,320 min / 28 days)
+// Computes exact local midnight ISO timestamp with DST-aware UTC offset (EST -05:00 vs EDT -04:00)
+function localDateMidnightToIso(dateStr: string, rawTz?: string): string {
+  const tz = normalizeTimeZone(rawTz);
+  const probeUtc = new Date(`${dateStr}T12:00:00Z`);
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    timeZoneName: "longOffset",
+  }).formatToParts(probeUtc);
+  const gmtPart = parts.find((p) => p.type === "timeZoneName")?.value || "GMT-05:00";
+  const offsetMatch = gmtPart.match(/^GMT([+-]\d{2}:\d{2})$/);
+  const offset = offsetMatch ? offsetMatch[1] : gmtPart === "GMT" ? "+00:00" : "-05:00";
+  return `${dateStr}T00:00:00${offset}`;
+}
+
 function computeImmediatePopupMinutes(startsAtIso: string): { minutes: number; immediate: boolean } {
   const diffMinutes = Math.floor((new Date(startsAtIso).getTime() - Date.now()) / 60_000);
   if (diffMinutes <= 1) return { minutes: 0, immediate: true };
@@ -107,8 +183,8 @@ function parseEventWindow(ev: GoogleEvent): { startsAt: string; endsAt: string; 
 
   if (ev.start.date && ev.end.date) {
     return {
-      startsAt: `${ev.start.date}T00:00:00-05:00`,
-      endsAt: `${ev.end.date}T00:00:00-05:00`,
+      startsAt: new Date(localDateMidnightToIso(ev.start.date, tz)).toISOString(),
+      endsAt: new Date(localDateMidnightToIso(ev.end.date, tz)).toISOString(),
       timezone: tz,
     };
   }
@@ -149,6 +225,31 @@ function formatReadableWindow(startsAtIso: string, endsAtIso: string, tz = DEFAU
     minute: "2-digit",
   });
   return `${dateFmt.format(start)} • ${timeFmt.format(start)} – ${timeFmt.format(end)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Scope Family Holds to Owner Resource (Nnamdi Media) + Linked Dependencies (Nfinity Studios)
+// ---------------------------------------------------------------------------
+async function resolveFamilyTargetResources(
+  supabase: SupabaseClient,
+  ownerResourceId: string,
+  allResources: ResourceRow[],
+): Promise<ResourceRow[]> {
+  const linkedIds = new Set<string>([ownerResourceId]);
+
+  const { data: deps } = await supabase
+    .from("resource_dependencies")
+    .select("source_resource_id, target_resource_id")
+    .eq("is_active", true)
+    .or(`source_resource_id.eq.${ownerResourceId},target_resource_id.eq.${ownerResourceId}`);
+
+  for (const dep of deps || []) {
+    if (dep.source_resource_id) linkedIds.add(dep.source_resource_id);
+    if (dep.target_resource_id) linkedIds.add(dep.target_resource_id);
+  }
+
+  const scoped = allResources.filter((r) => linkedIds.has(r.id));
+  return scoped.length > 0 ? scoped : allResources;
 }
 
 // ---------------------------------------------------------------------------
@@ -195,23 +296,34 @@ async function findAndDedupeCalendarEvents(
 }
 
 // ---------------------------------------------------------------------------
-// Direct Google Calendar Mirroring (Nfinity Studios & Linked Calendars)
+// Direct Google Calendar Mirroring (Nfinity Studios & Linked Studio Calendars)
 // ---------------------------------------------------------------------------
 async function upsertMirroredStudioEvents(
   accessToken: string,
+  adminCalendarId: string,
   targetResources: ResourceRow[],
   externalEventId: string,
-  summary: string,
+  rawSummary: string,
   window: { startsAt: string; endsAt: string; timezone: string },
   existingRefs: MirroredCalendarRef[],
-  isMaybe = false,
+  state: HoldVisualState = "review",
 ): Promise<{ refs: MirroredCalendarRef[]; duplicatesRemoved: number; errors: string[] }> {
   const updatedRefs: MirroredCalendarRef[] = [];
   const errors: string[] = [];
   let totalDuplicatesRemoved = 0;
+  const cleanTitle = stripWorkflowPrefix(rawSummary);
+
+  const isFree = state === "maybe" || state === "no";
+  const colorMap: Record<HoldVisualState, string> = {
+    review: "6",   // Tangerine
+    locked: "2",   // Sage Green
+    maybe: "5",    // Banana Yellow
+    no: "8",       // Graphite
+    conflict: "11" // Tomato Red
+  };
 
   for (const res of targetResources) {
-    if (!res.google_calendar_id || res.google_calendar_id.toLowerCase() === ADMIN_CALENDAR_EMAIL.toLowerCase()) {
+    if (!res.google_calendar_id || res.google_calendar_id.toLowerCase() === adminCalendarId.toLowerCase()) {
       continue;
     }
 
@@ -230,12 +342,12 @@ async function upsertMirroredStudioEvents(
 
     const safeTz = normalizeTimeZone(window.timezone);
     const body = {
-      summary: isMaybe ? `[MAYBE - FAMILY] ${summary}` : `[FAMILY HOLD] ${summary}`,
+      summary: formatStateSummary(state, cleanTitle),
       description: `Mirrored automatically from Family Calendar via SovereignEngine (${formatReadableWindow(window.startsAt, window.endsAt, safeTz)}).`,
       start: { dateTime: window.startsAt, timeZone: safeTz },
       end: { dateTime: window.endsAt, timeZone: safeTz },
-      transparency: isMaybe ? "transparent" : "opaque",
-      colorId: isMaybe ? "5" : "6",
+      transparency: isFree ? "transparent" : "opaque",
+      colorId: colorMap[state],
       reminders: { useDefault: false, overrides: [] },
       extendedProperties: {
         private: {
@@ -279,8 +391,8 @@ async function upsertMirroredStudioEvents(
       }
     } else {
       const errDetail = await createRes.text();
-      console.error(`Failed mirroring event "${summary}" (${externalEventId}) to ${res.name}:`, errDetail);
-      errors.push(`${summary} (${externalEventId}) -> ${res.name}: ${createRes.status} ${errDetail}`);
+      console.error(`Failed mirroring event "${cleanTitle}" (${externalEventId}) to ${res.name}:`, errDetail);
+      errors.push(`${cleanTitle} (${externalEventId}) -> ${res.name}: ${createRes.status} ${errDetail}`);
     }
 
     await sleep(150);
@@ -291,6 +403,7 @@ async function upsertMirroredStudioEvents(
 
 async function deleteMirroredStudioEvents(
   accessToken: string,
+  adminCalendarId: string,
   refs: MirroredCalendarRef[],
   targetResources?: ResourceRow[],
   externalEventId?: string,
@@ -309,7 +422,7 @@ async function deleteMirroredStudioEvents(
 
   if (targetResources && externalEventId) {
     for (const res of targetResources) {
-      if (!res.google_calendar_id || res.google_calendar_id.toLowerCase() === ADMIN_CALENDAR_EMAIL.toLowerCase()) {
+      if (!res.google_calendar_id || res.google_calendar_id.toLowerCase() === adminCalendarId.toLowerCase()) {
         continue;
       }
       const dedupe = await findAndDedupeCalendarEvents(
@@ -330,51 +443,78 @@ async function deleteMirroredStudioEvents(
 }
 
 // ---------------------------------------------------------------------------
-// Idempotent Review Event on Charles's Primary Calendar (Mobile Push + RSVP)
+// Idempotent Review Event on Nnamdi Media Primary Calendar (Mobile Push + RSVP)
 // ---------------------------------------------------------------------------
 async function ensureReviewEvent(
   accessToken: string,
+  adminCalendarId: string,
+  brandsLabel: string,
   externalEventId: string,
   rawSummary: string,
   window: { startsAt: string; endsAt: string; timezone: string },
   holdExpiresAt: string | null,
+  currentState: HoldVisualState = "review",
   forceImmediatePush = false,
 ): Promise<{ eventId: string | null; duplicatesRemoved: number; popupMinutes: number; immediatePush: boolean }> {
   const dedupe = await findAndDedupeCalendarEvents(
     accessToken,
-    ADMIN_CALENDAR_EMAIL,
+    adminCalendarId,
     "family_hold_review",
     externalEventId,
   );
 
   const safeTz = normalizeTimeZone(window.timezone);
-  const title = rawSummary.trim() || "Family Calendar Event";
+  const cleanTitle = stripWorkflowPrefix(rawSummary);
   const popup = computeImmediatePopupMinutes(window.startsAt);
 
   if (dedupe.canonicalEventId) {
-    if (forceImmediatePush) {
-      await googleCalendarFetch(
-        accessToken,
-        `/calendars/${encodeURIComponent(ADMIN_CALENDAR_EMAIL)}/events/${encodeURIComponent(dedupe.canonicalEventId)}?sendUpdates=none`,
-        {
-          method: "PATCH",
-          body: JSON.stringify({
-            summary: `[REVIEW HOLD] ${title}`,
-            transparency: "opaque",
-            attendees: [
-              {
-                email: ADMIN_CALENDAR_EMAIL,
-                responseStatus: "needsAction",
-              },
-            ],
-            reminders: {
-              useDefault: false,
-              overrides: [{ method: "popup", minutes: popup.minutes }],
-            },
-          }),
+    const activeState: HoldVisualState = forceImmediatePush ? "review" : currentState;
+    const isFree = activeState === "maybe" || activeState === "no";
+    const colorMap: Record<HoldVisualState, string> = {
+      review: "6",
+      locked: "2",
+      maybe: "5",
+      no: "8",
+      conflict: "11",
+    };
+
+    const patchBody: Record<string, unknown> = {
+      summary: formatStateSummary(activeState, cleanTitle),
+      start: { dateTime: window.startsAt, timeZone: safeTz },
+      end: { dateTime: window.endsAt, timeZone: safeTz },
+      transparency: isFree ? "transparent" : "opaque",
+      colorId: colorMap[activeState],
+      reminders: {
+        useDefault: false,
+        overrides: activeState === "review" ? [{ method: "popup", minutes: popup.minutes }] : [],
+      },
+      extendedProperties: {
+        private: {
+          sovereign_source: "family_hold_review",
+          external_event_id: externalEventId,
+          original_summary: cleanTitle,
         },
-      ).catch(() => {});
+      },
+    };
+
+    if (forceImmediatePush) {
+      patchBody.attendees = [
+        {
+          email: adminCalendarId,
+          responseStatus: "needsAction",
+        },
+      ];
     }
+
+    await googleCalendarFetch(
+      accessToken,
+      `/calendars/${encodeURIComponent(adminCalendarId)}/events/${encodeURIComponent(dedupe.canonicalEventId)}?sendUpdates=none`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patchBody),
+      },
+    ).catch(() => {});
+
     return {
       eventId: dedupe.canonicalEventId,
       duplicatesRemoved: dedupe.duplicatesRemoved,
@@ -394,21 +534,23 @@ async function ensureReviewEvent(
     : "4 hours";
 
   const payload = {
-    summary: `[REVIEW HOLD] ${title}`,
+    summary: formatStateSummary("review", cleanTitle),
     description: [
-      `Family calendar hold mirrored across Charles Nnamdi & Nfinity Studios.`,
+      `Family calendar hold mirrored across ${brandsLabel}.`,
       `Window: ${formatReadableWindow(window.startsAt, window.endsAt, safeTz)}`,
-      `Auto-releases to MAYBE at: ${expiryLabel} (paused automatically if you are on a confirmed shoot).`,
+      `Auto-releases to [0] Maybe at: ${expiryLabel} (paused automatically if you are on a confirmed shoot).`,
       ``,
-      `• Set Going to YES to lock both calendars permanently.`,
-      `• Set Going to MAYBE or NO to reopen availability now.`,
+      `• [!] YES   -> Locks both calendars permanently (Busy, notifications off).`,
+      `• [0] MAYBE -> Reopens availability now (Free, notifications off).`,
+      `• [X] NO    -> Reopens availability now (Free, stays on schedule with notifications off so you can change to Yes anytime).`,
     ].join("\n"),
     start: { dateTime: window.startsAt, timeZone: safeTz },
     end: { dateTime: window.endsAt, timeZone: safeTz },
     transparency: "opaque",
+    colorId: "6",
     attendees: [
       {
-        email: ADMIN_CALENDAR_EMAIL,
+        email: adminCalendarId,
         responseStatus: "needsAction",
       },
     ],
@@ -420,14 +562,14 @@ async function ensureReviewEvent(
       private: {
         sovereign_source: "family_hold_review",
         external_event_id: externalEventId,
-        original_summary: title,
+        original_summary: cleanTitle,
       },
     },
   };
 
   const res = await googleCalendarFetch(
     accessToken,
-    `/calendars/${encodeURIComponent(ADMIN_CALENDAR_EMAIL)}/events?sendUpdates=none`,
+    `/calendars/${encodeURIComponent(adminCalendarId)}/events?sendUpdates=none`,
     {
       method: "POST",
       body: JSON.stringify(payload),
@@ -455,12 +597,16 @@ async function ensureReviewEvent(
 
 async function patchReviewEventState(
   accessToken: string,
+  adminCalendarId: string,
   reviewEventId: string,
-  state: "locked" | "maybe" | "conflict" | "time_updated",
-  originalSummary: string,
+  state: HoldVisualState,
+  rawSummary: string,
   window?: { startsAt: string; endsAt: string; timezone: string },
 ): Promise<void> {
-  const patchBody: Record<string, unknown> = {};
+  const cleanTitle = stripWorkflowPrefix(rawSummary);
+  const patchBody: Record<string, unknown> = {
+    summary: formatStateSummary(state, cleanTitle),
+  };
 
   if (window) {
     const safeTz = normalizeTimeZone(window.timezone);
@@ -469,19 +615,20 @@ async function patchReviewEventState(
   }
 
   if (state === "locked") {
-    patchBody.summary = `[LOCKED] ${originalSummary}`;
     patchBody.transparency = "opaque";
-    patchBody.colorId = "2";
+    patchBody.colorId = "2"; // Sage Green
     patchBody.reminders = { useDefault: false, overrides: [] };
   } else if (state === "maybe") {
-    patchBody.summary = `[MAYBE] ${originalSummary}`;
-    patchBody.transparency = "transparent";
-    patchBody.colorId = "5";
+    patchBody.transparency = "transparent"; // Free
+    patchBody.colorId = "5"; // Banana Yellow
+    patchBody.reminders = { useDefault: false, overrides: [] };
+  } else if (state === "no") {
+    patchBody.transparency = "transparent"; // Free — stays on schedule with notifications off
+    patchBody.colorId = "8"; // Graphite
     patchBody.reminders = { useDefault: false, overrides: [] };
   } else if (state === "conflict") {
-    patchBody.summary = `[CONFLICT - CLIENT BOOKED] ${originalSummary}`;
     patchBody.transparency = "opaque";
-    patchBody.colorId = "11";
+    patchBody.colorId = "11"; // Tomato Red
     patchBody.description =
       `ALERT: A confirmed client booking already holds this slot in SovereignEngine. ` +
       `Review your schedule before making changes.`;
@@ -493,7 +640,7 @@ async function patchReviewEventState(
 
   await googleCalendarFetch(
     accessToken,
-    `/calendars/${encodeURIComponent(ADMIN_CALENDAR_EMAIL)}/events/${encodeURIComponent(reviewEventId)}?sendUpdates=none`,
+    `/calendars/${encodeURIComponent(adminCalendarId)}/events/${encodeURIComponent(reviewEventId)}?sendUpdates=none`,
     {
       method: "PATCH",
       body: JSON.stringify(patchBody),
@@ -503,43 +650,47 @@ async function patchReviewEventState(
 
 async function deleteReviewEvent(
   accessToken: string,
+  adminCalendarId: string,
   reviewEventId: string | null | undefined,
   externalEventId: string,
 ): Promise<void> {
   if (reviewEventId) {
     await googleCalendarFetch(
       accessToken,
-      `/calendars/${encodeURIComponent(ADMIN_CALENDAR_EMAIL)}/events/${encodeURIComponent(reviewEventId)}?sendUpdates=none`,
+      `/calendars/${encodeURIComponent(adminCalendarId)}/events/${encodeURIComponent(reviewEventId)}?sendUpdates=none`,
       { method: "DELETE" },
     ).catch(() => {});
   }
   const dedupe = await findAndDedupeCalendarEvents(
     accessToken,
-    ADMIN_CALENDAR_EMAIL,
+    adminCalendarId,
     "family_hold_review",
     externalEventId,
   );
   if (dedupe.canonicalEventId) {
     await googleCalendarFetch(
       accessToken,
-      `/calendars/${encodeURIComponent(ADMIN_CALENDAR_EMAIL)}/events/${encodeURIComponent(dedupe.canonicalEventId)}?sendUpdates=none`,
+      `/calendars/${encodeURIComponent(adminCalendarId)}/events/${encodeURIComponent(dedupe.canonicalEventId)}?sendUpdates=none`,
       { method: "DELETE" },
     ).catch(() => {});
   }
 }
 
 // ---------------------------------------------------------------------------
-// Fire Mobile Push Notifications Now for Pending [REVIEW HOLD] Events
+// Fire Mobile Push Notifications Now for Pending [?] Hold Events
 // ---------------------------------------------------------------------------
 async function triggerPendingHoldNotifications(
   supabase: SupabaseClient,
   accessToken: string,
+  adminCalendarId: string,
+  allResources: ResourceRow[],
 ): Promise<Record<string, unknown>> {
+  const brandsLabel = allResources.map((r) => r.name).join(" & ") || "Nnamdi Media & Nfinity Studios";
+
   const { data: rows, error } = await supabase
     .from("resource_blocks")
     .select("external_event_id, summary, blocked_range, timezone, hold_expires_at, review_status")
     .eq("block_source", "family_calendar")
-    .eq("status", "active")
     .in("review_status", ["pending_review", "auto_released_maybe"])
     .order("blocked_range", { ascending: true });
 
@@ -552,7 +703,6 @@ async function triggerPendingHoldNotifications(
     if (!row.external_event_id || seen.has(row.external_event_id)) continue;
     seen.add(row.external_event_id);
 
-    // Re-arm pending_review with a fresh 4-hour window if testing an auto-released hold
     if (row.review_status === "auto_released_maybe") {
       await supabase
         .from("resource_blocks")
@@ -571,10 +721,13 @@ async function triggerPendingHoldNotifications(
 
     const review = await ensureReviewEvent(
       accessToken,
+      adminCalendarId,
+      brandsLabel,
       row.external_event_id,
       row.summary || "Family Hold",
       window,
       row.hold_expires_at,
+      "review",
       true,
     );
 
@@ -588,12 +741,12 @@ async function triggerPendingHoldNotifications(
 
     notified.push({
       external_event_id: row.external_event_id,
-      summary: row.summary || "Family Hold",
+      title: formatStateSummary("review", stripWorkflowPrefix(row.summary)),
       window_est: formatReadableWindow(window.startsAt, window.endsAt, window.timezone),
       review_event_id: review.eventId,
       popup_offset_minutes: review.popupMinutes,
       push_delivery: review.immediatePush
-        ? "Scheduled (~60 seconds to dm@charlesnnamdi.com mobile app)"
+        ? `Scheduled (~60 seconds to ${adminCalendarId} mobile app)`
         : "Event is >28 days out (scheduled 24h before event start)",
     });
 
@@ -601,21 +754,23 @@ async function triggerPendingHoldNotifications(
   }
 
   return {
+    admin_calendar_id: adminCalendarId,
     total_pending_holds_notified: notified.length,
     events: notified,
   };
 }
 
 // ---------------------------------------------------------------------------
-// Reconcile Mobile Responses & Cron Auto-Maybe Releases
+// Reconcile Mobile Responses ([!], [0], [X]) & Cron Auto-Maybe Releases
 // ---------------------------------------------------------------------------
 async function syncReviewInviteResponses(
   supabase: SupabaseClient,
   accessToken: string,
+  adminCalendarId: string,
   allResources: ResourceRow[],
 ): Promise<Record<string, unknown>> {
   const url =
-    `/calendars/${encodeURIComponent(ADMIN_CALENDAR_EMAIL)}/events` +
+    `/calendars/${encodeURIComponent(adminCalendarId)}/events` +
     `?privateExtendedProperty=${encodeURIComponent("sovereign_source=family_hold_review")}` +
     `&singleEvents=true&maxResults=250` +
     `&timeMin=${encodeURIComponent(new Date(Date.now() - 24 * 3600_000).toISOString())}`;
@@ -629,6 +784,7 @@ async function syncReviewInviteResponses(
   const events: GoogleEvent[] = data.items || [];
   let sanctioned = 0;
   let releasedMaybe = 0;
+  let releasedNo = 0;
   let conflicts = 0;
 
   for (const ev of events) {
@@ -636,28 +792,27 @@ async function syncReviewInviteResponses(
     const externalEventId = ev.extendedProperties?.private?.external_event_id;
     if (!externalEventId) continue;
 
-    const originalSummary =
-      ev.extendedProperties?.private?.original_summary ||
-      (ev.summary || "Family Event").replace(
-        /^\[(REVIEW HOLD|LOCKED|MAYBE|CONFLICT - CLIENT BOOKED)\]\s*/i,
-        "",
-      );
+    const cleanTitle = stripWorkflowPrefix(
+      ev.extendedProperties?.private?.original_summary || ev.summary,
+    );
 
     const adminAttendee = (ev.attendees || []).find(
-      (a) => a.email?.toLowerCase() === ADMIN_CALENDAR_EMAIL.toLowerCase(),
+      (a) => a.email?.toLowerCase() === adminCalendarId.toLowerCase(),
     );
     const rsvp = adminAttendee?.responseStatus;
     if (!rsvp || rsvp === "needsAction") continue;
 
     const { data: existingBlocks } = await supabase
       .from("resource_blocks")
-      .select("id, review_status, summary, mirrored_calendar_events")
+      .select("id, resource_id, status, review_status, summary, mirrored_calendar_events")
       .eq("block_source", "family_calendar")
-      .eq("external_event_id", externalEventId)
-      .limit(1);
+      .eq("external_event_id", externalEventId);
 
     const block = existingBlocks?.[0];
     if (!block) continue;
+
+    const scopedIds = new Set((existingBlocks || []).map((b) => b.resource_id));
+    const scopedResources = allResources.filter((r) => scopedIds.has(r.id));
 
     if (rsvp === "accepted" && block.review_status !== "sanctioned" && block.review_status !== "conflict_client_booked") {
       const { data: outcomeData, error } = await supabase.rpc("review_family_hold", {
@@ -667,47 +822,77 @@ async function syncReviewInviteResponses(
       if (!error && outcomeData) {
         if (outcomeData.outcome === "conflict_client_booked") {
           conflicts++;
-          await patchReviewEventState(accessToken, ev.id, "conflict", originalSummary);
+          await patchReviewEventState(accessToken, adminCalendarId, ev.id, "conflict", cleanTitle);
         } else {
+          await supabase
+            .from("resource_blocks")
+            .update({
+              status: "active",
+              review_status: "sanctioned",
+              hold_expires_at: null,
+              reviewed_at: new Date().toISOString(),
+            })
+            .eq("block_source", "family_calendar")
+            .eq("external_event_id", externalEventId);
+
           sanctioned++;
-          await patchReviewEventState(accessToken, ev.id, "locked", originalSummary);
+          await patchReviewEventState(accessToken, adminCalendarId, ev.id, "locked", cleanTitle);
           const window = parseEventWindow(ev);
           if (window) {
             await upsertMirroredStudioEvents(
               accessToken,
-              allResources,
+              adminCalendarId,
+              scopedResources,
               externalEventId,
-              originalSummary,
+              cleanTitle,
               window,
               (block.mirrored_calendar_events as MirroredCalendarRef[]) || [],
-              false,
+              "locked",
             );
           }
         }
       }
-    } else if (
-      (rsvp === "tentative" || rsvp === "declined") &&
-      block.review_status !== "manual_released_maybe" &&
-      block.review_status !== "auto_released_maybe"
-    ) {
-      const decision = rsvp === "tentative" ? "maybe" : "release";
+    } else if (rsvp === "tentative" && block.review_status !== "manual_released_maybe") {
       const { error } = await supabase.rpc("review_family_hold", {
         p_external_event_id: externalEventId,
-        p_decision: decision,
+        p_decision: "maybe",
       });
       if (!error) {
         releasedMaybe++;
-        await patchReviewEventState(accessToken, ev.id, "maybe", originalSummary);
+        await patchReviewEventState(accessToken, adminCalendarId, ev.id, "maybe", cleanTitle);
         const window = parseEventWindow(ev);
         if (window) {
           await upsertMirroredStudioEvents(
             accessToken,
-            allResources,
+            adminCalendarId,
+            scopedResources,
             externalEventId,
-            originalSummary,
+            cleanTitle,
             window,
             (block.mirrored_calendar_events as MirroredCalendarRef[]) || [],
-            true,
+            "maybe",
+          );
+        }
+      }
+    } else if (rsvp === "declined" && block.review_status !== "released") {
+      const { error } = await supabase.rpc("review_family_hold", {
+        p_external_event_id: externalEventId,
+        p_decision: "release",
+      });
+      if (!error) {
+        releasedNo++;
+        await patchReviewEventState(accessToken, adminCalendarId, ev.id, "no", cleanTitle);
+        const window = parseEventWindow(ev);
+        if (window) {
+          await upsertMirroredStudioEvents(
+            accessToken,
+            adminCalendarId,
+            scopedResources,
+            externalEventId,
+            cleanTitle,
+            window,
+            (block.mirrored_calendar_events as MirroredCalendarRef[]) || [],
+            "no",
           );
         }
       }
@@ -725,13 +910,15 @@ async function syncReviewInviteResponses(
   for (const row of autoReleasedRows || []) {
     if (reconciledIds.has(row.external_event_id)) continue;
     reconciledIds.add(row.external_event_id);
+    const cleanTitle = stripWorkflowPrefix(row.summary);
 
     if (row.review_calendar_event_id) {
       await patchReviewEventState(
         accessToken,
+        adminCalendarId,
         row.review_calendar_event_id,
         "maybe",
-        row.summary || "Family Calendar Event",
+        cleanTitle,
       );
     }
 
@@ -743,9 +930,10 @@ async function syncReviewInviteResponses(
         {
           method: "PATCH",
           body: JSON.stringify({
-            summary: `[MAYBE - FAMILY] ${row.summary || "Family Hold"}`,
+            summary: formatStateSummary("maybe", cleanTitle),
             transparency: "transparent",
             colorId: "5",
+            reminders: { useDefault: false, overrides: [] },
           }),
         },
       ).catch(() => {});
@@ -759,10 +947,11 @@ async function syncReviewInviteResponses(
   }
 
   return {
-    rsvp_sanctioned: sanctioned,
-    rsvp_released_maybe: releasedMaybe,
+    rsvp_locked_exclamation: sanctioned,
+    rsvp_maybe_zero: releasedMaybe,
+    rsvp_no_x: releasedNo,
     rsvp_conflicts: conflicts,
-    cron_maybe_synced_to_gcal: reconciledIds.size,
+    cron_maybe_zero_synced: reconciledIds.size,
   };
 }
 
@@ -788,7 +977,7 @@ async function registerAllCalendarWatches(
       : [];
     for (const entry of familyList) {
       const calId = typeof entry === "string" ? entry : entry?.calendar_id;
-      if (calId && calId !== "HER_CALENDAR_ID@gmail.com" && !seen.has(calId)) {
+      if (calId && !seen.has(calId)) {
         seen.add(calId);
         targets.push({ resource_id: res.id, calendar_id: calId });
       }
@@ -948,11 +1137,13 @@ async function fetchCalendarEvents(
 }
 
 // ---------------------------------------------------------------------------
-// Sync & Deduplicate Shared Family Calendar -> Nfinity & Charles
+// Sync & Deduplicate Shared Family Calendar -> Nnamdi Media & Nfinity Studios
 // ---------------------------------------------------------------------------
 async function syncFamilyCalendar(
   supabase: SupabaseClient,
   accessToken: string,
+  adminCalendarId: string,
+  ownerResourceId: string,
   familyCalendarId: string,
   allResources: ResourceRow[],
   fullAudit = false,
@@ -970,7 +1161,10 @@ async function syncFamilyCalendar(
     fullAudit,
   );
 
-  const targetResourceIds = allResources.map((r) => r.id);
+  const targetResources = await resolveFamilyTargetResources(supabase, ownerResourceId, allResources);
+  const targetResourceIds = targetResources.map((r) => r.id);
+  const brandsLabel = targetResources.map((r) => r.name).join(" & ") || "Nnamdi Media & Nfinity Studios";
+
   let createdCount = 0;
   let updatedCount = 0;
   let clearedCount = 0;
@@ -1007,8 +1201,8 @@ async function syncFamilyCalendar(
           .eq("block_source", "family_calendar")
           .eq("external_event_id", ev.id);
 
-        await deleteReviewEvent(accessToken, reviewEventId, ev.id);
-        await deleteMirroredStudioEvents(accessToken, mirroredRefs, allResources, ev.id);
+        await deleteReviewEvent(accessToken, adminCalendarId, reviewEventId, ev.id);
+        await deleteMirroredStudioEvents(accessToken, adminCalendarId, mirroredRefs, targetResources, ev.id);
         clearedCount++;
       } else if (ev.status !== "cancelled") {
         skippedFreeManifest.push({
@@ -1025,38 +1219,43 @@ async function syncFamilyCalendar(
     const window = parseEventWindow(ev);
     if (!window) continue;
     const blockedRange = `[${window.startsAt},${window.endsAt})`;
-    const summary = ev.summary?.trim() || "Family Hold";
+    const cleanTitle = stripWorkflowPrefix(ev.summary);
 
     if (existingRows && existingRows.length > 0) {
       const existingRefs = (existingRows[0]?.mirrored_calendar_events as MirroredCalendarRef[]) || [];
-      const isMaybe =
-        existingRows[0]?.review_status === "auto_released_maybe" ||
-        existingRows[0]?.review_status === "manual_released_maybe";
+      const visualState = stateFromReviewStatus(existingRows[0]?.review_status);
 
       const mirrorResult = await upsertMirroredStudioEvents(
         accessToken,
-        allResources,
+        adminCalendarId,
+        targetResources,
         ev.id,
-        summary,
+        cleanTitle,
         window,
         existingRefs,
-        isMaybe,
+        visualState,
       );
       duplicatesPurged += mirrorResult.duplicatesRemoved;
       mirrorErrors.push(...mirrorResult.errors);
 
-      const reviewResult = await ensureReviewEvent(accessToken, ev.id, summary, window, null, false);
+      const reviewResult = await ensureReviewEvent(
+        accessToken,
+        adminCalendarId,
+        brandsLabel,
+        ev.id,
+        cleanTitle,
+        window,
+        null,
+        visualState,
+        false,
+      );
       duplicatesPurged += reviewResult.duplicatesRemoved;
-
-      if (reviewResult.eventId) {
-        await patchReviewEventState(accessToken, reviewResult.eventId, "time_updated", summary, window);
-      }
 
       await supabase
         .from("resource_blocks")
         .update({
           blocked_range: blockedRange,
-          summary,
+          summary: cleanTitle,
           timezone: window.timezone,
           mirrored_calendar_events: mirrorResult.refs,
           ...(reviewResult.eventId ? { review_calendar_event_id: reviewResult.eventId } : {}),
@@ -1067,7 +1266,7 @@ async function syncFamilyCalendar(
       updatedCount++;
       activeManifest.push({
         external_event_id: ev.id,
-        summary,
+        display_title: formatStateSummary(visualState, cleanTitle),
         starts_at: window.startsAt,
         ends_at: window.endsAt,
         review_status: existingRows[0]?.review_status,
@@ -1079,12 +1278,13 @@ async function syncFamilyCalendar(
 
     const mirrorResult = await upsertMirroredStudioEvents(
       accessToken,
-      allResources,
+      adminCalendarId,
+      targetResources,
       ev.id,
-      summary,
+      cleanTitle,
       window,
       [],
-      false,
+      "review",
     );
     duplicatesPurged += mirrorResult.duplicatesRemoved;
     mirrorErrors.push(...mirrorResult.errors);
@@ -1095,7 +1295,7 @@ async function syncFamilyCalendar(
       status: "active",
       review_status: "pending_review",
       blocked_range: blockedRange,
-      summary,
+      summary: cleanTitle,
       external_event_id: ev.id,
       timezone: window.timezone,
       mirrored_calendar_events: mirrorResult.refs,
@@ -1112,7 +1312,17 @@ async function syncFamilyCalendar(
     }
 
     const holdExpiresAt = insertedRows?.[0]?.hold_expires_at || null;
-    const reviewResult = await ensureReviewEvent(accessToken, ev.id, summary, window, holdExpiresAt, false);
+    const reviewResult = await ensureReviewEvent(
+      accessToken,
+      adminCalendarId,
+      brandsLabel,
+      ev.id,
+      cleanTitle,
+      window,
+      holdExpiresAt,
+      "review",
+      false,
+    );
     duplicatesPurged += reviewResult.duplicatesRemoved;
 
     if (reviewResult.eventId) {
@@ -1126,7 +1336,7 @@ async function syncFamilyCalendar(
     createdCount++;
     activeManifest.push({
       external_event_id: ev.id,
-      summary,
+      display_title: formatStateSummary("review", cleanTitle),
       starts_at: window.startsAt,
       ends_at: window.endsAt,
       review_status: "pending_review",
@@ -1143,6 +1353,8 @@ async function syncFamilyCalendar(
 
   return {
     calendar_id: familyCalendarId,
+    admin_calendar_id: adminCalendarId,
+    scoped_resources: targetResources.map((r) => r.name),
     scan_horizon_days: 365,
     events_scanned: events.length,
     holds_created: createdCount,
@@ -1287,6 +1499,7 @@ serve(async (req: Request) => {
 
     if (resErr) throw resErr;
     const allResources = (resources || []) as ResourceRow[];
+    const adminCalendarId = resolveAdminCalendarId(allResources);
 
     if (payload.action === "register_watches") {
       const watchSummary = await registerAllCalendarWatches(supabase, accessToken, allResources);
@@ -1297,14 +1510,24 @@ serve(async (req: Request) => {
     }
 
     if (payload.action === "notify_pending_holds") {
-      const notifySummary = await triggerPendingHoldNotifications(supabase, accessToken);
+      const notifySummary = await triggerPendingHoldNotifications(
+        supabase,
+        accessToken,
+        adminCalendarId,
+        allResources,
+      );
       return new Response(JSON.stringify({ ok: true, action: "notify_pending_holds", ...notifySummary }), {
         status: 200,
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
 
-    const rsvpSummary = await syncReviewInviteResponses(supabase, accessToken, allResources);
+    const rsvpSummary = await syncReviewInviteResponses(
+      supabase,
+      accessToken,
+      adminCalendarId,
+      allResources,
+    );
 
     const familyResults: Record<string, unknown>[] = [];
     const directResults: Record<string, unknown>[] = [];
@@ -1316,10 +1539,18 @@ serve(async (req: Request) => {
         : [];
       for (const entry of familyCalendars) {
         const fcId = typeof entry === "string" ? entry : entry?.calendar_id;
-        if (!fcId || fcId === "HER_CALENDAR_ID@gmail.com" || syncedFamilyIds.has(fcId)) continue;
+        if (!fcId || syncedFamilyIds.has(fcId)) continue;
         syncedFamilyIds.add(fcId);
         familyResults.push(
-          await syncFamilyCalendar(supabase, accessToken, fcId, allResources, fullAudit),
+          await syncFamilyCalendar(
+            supabase,
+            accessToken,
+            adminCalendarId,
+            res.id,
+            fcId,
+            allResources,
+            fullAudit,
+          ),
         );
       }
 
@@ -1332,6 +1563,7 @@ serve(async (req: Request) => {
       JSON.stringify({
         ok: true,
         mode: fullAudit ? "audit_and_reconcile_365d" : "incremental_sync",
+        admin_calendar_id: adminCalendarId,
         rsvp_reconciliation: rsvpSummary,
         family_calendars: familyResults,
         direct_calendars: directResults,
