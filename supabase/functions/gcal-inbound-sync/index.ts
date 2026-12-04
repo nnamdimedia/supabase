@@ -20,6 +20,7 @@ interface GoogleEvent {
   summary?: string;
   description?: string;
   transparency?: string;
+  colorId?: string;
   start?: { dateTime?: string; date?: string; timeZone?: string };
   end?: { dateTime?: string; date?: string; timeZone?: string };
   attendees?: Array<{
@@ -46,7 +47,6 @@ interface MirroredCalendarRef {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Resolves the primary reviewer calendar (e.g., dm@charlesnnamdi.com) from the Nnamdi Media resource row
 function resolveAdminCalendarId(allResources: ResourceRow[]): string {
   const familyOwner = allResources.find(
     (r) =>
@@ -118,7 +118,6 @@ function normalizeTimeZone(rawTz?: string): string {
   }
 }
 
-// Computes exact local midnight ISO timestamp with DST-aware UTC offset (EST -05:00 vs EDT -04:00)
 function localDateMidnightToIso(dateStr: string, rawTz?: string): string {
   const tz = normalizeTimeZone(rawTz);
   const probeUtc = new Date(`${dateStr}T12:00:00Z`);
@@ -137,6 +136,11 @@ function computeImmediatePopupMinutes(startsAtIso: string): { minutes: number; i
   if (diffMinutes <= 1) return { minutes: 0, immediate: true };
   if (diffMinutes <= 40_320) return { minutes: diffMinutes - 1, immediate: true };
   return { minutes: 1440, immediate: false };
+}
+
+function sameTimestamp(a?: string, b?: string): boolean {
+  if (!a || !b) return false;
+  return new Date(a).getTime() === new Date(b).getTime();
 }
 
 async function googleCalendarFetch(
@@ -161,7 +165,7 @@ async function googleCalendarFetch(
       bodyText.includes("rateLimitExceeded") ||
       bodyText.includes("userRateLimitExceeded")
     ) {
-      await sleep(500 * Math.pow(2, attempt));
+      await sleep(600 * Math.pow(2, attempt));
       return googleCalendarFetch(accessToken, path, init, attempt + 1);
     }
   }
@@ -227,9 +231,6 @@ function formatReadableWindow(startsAtIso: string, endsAtIso: string, tz = DEFAU
   return `${dateFmt.format(start)} • ${timeFmt.format(start)} – ${timeFmt.format(end)}`;
 }
 
-// ---------------------------------------------------------------------------
-// Scope Family Holds to Owner Resource (Nnamdi Media) + Linked Dependencies (Nfinity Studios)
-// ---------------------------------------------------------------------------
 async function resolveFamilyTargetResources(
   supabase: SupabaseClient,
   ownerResourceId: string,
@@ -253,50 +254,64 @@ async function resolveFamilyTargetResources(
 }
 
 // ---------------------------------------------------------------------------
-// Idempotent Lookup & Deduplication Helper on Google Calendar
+// Bulk Prefetch & Deduplicate Tagged Events on a Calendar (1 GET per calendar)
 // ---------------------------------------------------------------------------
-async function findAndDedupeCalendarEvents(
+async function prefetchTaggedEvents(
   accessToken: string,
   calendarId: string,
   sourceTag: string,
-  externalEventId: string,
-): Promise<{ canonicalEventId: string | null; duplicatesRemoved: number }> {
-  const query =
-    `/calendars/${encodeURIComponent(calendarId)}/events` +
-    `?privateExtendedProperty=${encodeURIComponent(`sovereign_source=${sourceTag}`)}` +
-    `&privateExtendedProperty=${encodeURIComponent(`external_event_id=${externalEventId}`)}` +
-    `&showDeleted=false&singleEvents=true&maxResults=50`;
-
-  const res = await googleCalendarFetch(accessToken, query);
-  if (!res.ok) {
-    return { canonicalEventId: null, duplicatesRemoved: 0 };
-  }
-
-  const data = await res.json();
-  const activeItems = ((data.items || []) as GoogleEvent[]).filter((e) => e.status !== "cancelled");
-  if (activeItems.length === 0) {
-    return { canonicalEventId: null, duplicatesRemoved: 0 };
-  }
-
-  const canonicalEventId = activeItems[0].id;
+): Promise<{ byExternalId: Map<string, GoogleEvent>; duplicatesRemoved: number }> {
+  const byExternalId = new Map<string, GoogleEvent>();
   let duplicatesRemoved = 0;
+  let pageToken: string | undefined = undefined;
 
-  for (const dup of activeItems.slice(1)) {
-    const delRes = await googleCalendarFetch(
+  while (true) {
+    const params = new URLSearchParams({
+      privateExtendedProperty: `sovereign_source=${sourceTag}`,
+      showDeleted: "false",
+      singleEvents: "true",
+      maxResults: "250",
+    });
+    if (pageToken) params.set("pageToken", pageToken);
+
+    const res = await googleCalendarFetch(
       accessToken,
-      `/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(dup.id)}?sendUpdates=none`,
-      { method: "DELETE" },
+      `/calendars/${encodeURIComponent(calendarId)}/events?${params.toString()}`,
     );
-    if (delRes.ok || delRes.status === 404 || delRes.status === 410) {
-      duplicatesRemoved++;
+    if (!res.ok) break;
+
+    const data = await res.json();
+    for (const item of (data.items || []) as GoogleEvent[]) {
+      if (item.status === "cancelled") continue;
+      const extId = item.extendedProperties?.private?.external_event_id;
+      if (!extId) continue;
+
+      if (!byExternalId.has(extId)) {
+        byExternalId.set(extId, item);
+      } else {
+        const delRes = await googleCalendarFetch(
+          accessToken,
+          `/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(item.id)}?sendUpdates=none`,
+          { method: "DELETE" },
+        );
+        if (delRes.ok || delRes.status === 404 || delRes.status === 410) {
+          duplicatesRemoved++;
+        }
+      }
+    }
+
+    if (data.nextPageToken) {
+      pageToken = data.nextPageToken;
+    } else {
+      break;
     }
   }
 
-  return { canonicalEventId, duplicatesRemoved };
+  return { byExternalId, duplicatesRemoved };
 }
 
 // ---------------------------------------------------------------------------
-// Direct Google Calendar Mirroring (Nfinity Studios & Linked Studio Calendars)
+// Direct Google Calendar Mirroring (Nfinity Studios) with No-Op Skip
 // ---------------------------------------------------------------------------
 async function upsertMirroredStudioEvents(
   accessToken: string,
@@ -307,47 +322,59 @@ async function upsertMirroredStudioEvents(
   window: { startsAt: string; endsAt: string; timezone: string },
   existingRefs: MirroredCalendarRef[],
   state: HoldVisualState = "review",
-): Promise<{ refs: MirroredCalendarRef[]; duplicatesRemoved: number; errors: string[] }> {
+  prefetchedMirrors?: Map<string, Map<string, GoogleEvent>>,
+): Promise<{ refs: MirroredCalendarRef[]; errors: string[] }> {
   const updatedRefs: MirroredCalendarRef[] = [];
   const errors: string[] = [];
-  let totalDuplicatesRemoved = 0;
   const cleanTitle = stripWorkflowPrefix(rawSummary);
-
+  const targetSummary = formatStateSummary(state, cleanTitle);
   const isFree = state === "maybe" || state === "no";
+  const targetTransparency = isFree ? "transparent" : "opaque";
   const colorMap: Record<HoldVisualState, string> = {
-    review: "6",   // Tangerine
-    locked: "2",   // Sage Green
-    maybe: "5",    // Banana Yellow
-    no: "8",       // Graphite
-    conflict: "11" // Tomato Red
+    review: "6",
+    locked: "2",
+    maybe: "5",
+    no: "8",
+    conflict: "11",
   };
+  const targetColorId = colorMap[state];
 
   for (const res of targetResources) {
     if (!res.google_calendar_id || res.google_calendar_id.toLowerCase() === adminCalendarId.toLowerCase()) {
       continue;
     }
 
-    const dedupe = await findAndDedupeCalendarEvents(
-      accessToken,
-      res.google_calendar_id,
-      "family_calendar_mirror",
-      externalEventId,
-    );
-    totalDuplicatesRemoved += dedupe.duplicatesRemoved;
-
+    const liveEvent = prefetchedMirrors?.get(res.google_calendar_id)?.get(externalEventId);
     const existingId =
-      dedupe.canonicalEventId ||
+      liveEvent?.id ||
       existingRefs.find((r) => r.google_calendar_id === res.google_calendar_id)?.event_id ||
       null;
 
+    // Skip PATCH if live event on Nfinity Studios already matches state, summary, and timestamps
+    if (
+      liveEvent &&
+      liveEvent.summary === targetSummary &&
+      (liveEvent.transparency || "opaque") === targetTransparency &&
+      liveEvent.colorId === targetColorId &&
+      sameTimestamp(liveEvent.start?.dateTime, window.startsAt) &&
+      sameTimestamp(liveEvent.end?.dateTime, window.endsAt)
+    ) {
+      updatedRefs.push({
+        resource_id: res.id,
+        google_calendar_id: res.google_calendar_id,
+        event_id: liveEvent.id,
+      });
+      continue;
+    }
+
     const safeTz = normalizeTimeZone(window.timezone);
     const body = {
-      summary: formatStateSummary(state, cleanTitle),
+      summary: targetSummary,
       description: `Mirrored automatically from Family Calendar via SovereignEngine (${formatReadableWindow(window.startsAt, window.endsAt, safeTz)}).`,
       start: { dateTime: window.startsAt, timeZone: safeTz },
       end: { dateTime: window.endsAt, timeZone: safeTz },
-      transparency: isFree ? "transparent" : "opaque",
-      colorId: colorMap[state],
+      transparency: targetTransparency,
+      colorId: targetColorId,
       reminders: { useDefault: false, overrides: [] },
       extendedProperties: {
         private: {
@@ -369,7 +396,7 @@ async function upsertMirroredStudioEvents(
           google_calendar_id: res.google_calendar_id,
           event_id: existingId,
         });
-        await sleep(150);
+        await sleep(120);
         continue;
       }
     }
@@ -395,10 +422,10 @@ async function upsertMirroredStudioEvents(
       errors.push(`${cleanTitle} (${externalEventId}) -> ${res.name}: ${createRes.status} ${errDetail}`);
     }
 
-    await sleep(150);
+    await sleep(120);
   }
 
-  return { refs: updatedRefs, duplicatesRemoved: totalDuplicatesRemoved, errors };
+  return { refs: updatedRefs, errors };
 }
 
 async function deleteMirroredStudioEvents(
@@ -407,6 +434,7 @@ async function deleteMirroredStudioEvents(
   refs: MirroredCalendarRef[],
   targetResources?: ResourceRow[],
   externalEventId?: string,
+  prefetchedMirrors?: Map<string, Map<string, GoogleEvent>>,
 ): Promise<void> {
   const deletedIds = new Set<string>();
 
@@ -420,21 +448,16 @@ async function deleteMirroredStudioEvents(
     ).catch(() => {});
   }
 
-  if (targetResources && externalEventId) {
+  if (targetResources && externalEventId && prefetchedMirrors) {
     for (const res of targetResources) {
       if (!res.google_calendar_id || res.google_calendar_id.toLowerCase() === adminCalendarId.toLowerCase()) {
         continue;
       }
-      const dedupe = await findAndDedupeCalendarEvents(
-        accessToken,
-        res.google_calendar_id,
-        "family_calendar_mirror",
-        externalEventId,
-      );
-      if (dedupe.canonicalEventId && !deletedIds.has(dedupe.canonicalEventId)) {
+      const liveEvent = prefetchedMirrors.get(res.google_calendar_id)?.get(externalEventId);
+      if (liveEvent && !deletedIds.has(liveEvent.id)) {
         await googleCalendarFetch(
           accessToken,
-          `/calendars/${encodeURIComponent(res.google_calendar_id)}/events/${encodeURIComponent(dedupe.canonicalEventId)}?sendUpdates=none`,
+          `/calendars/${encodeURIComponent(res.google_calendar_id)}/events/${encodeURIComponent(liveEvent.id)}?sendUpdates=none`,
           { method: "DELETE" },
         ).catch(() => {});
       }
@@ -443,7 +466,7 @@ async function deleteMirroredStudioEvents(
 }
 
 // ---------------------------------------------------------------------------
-// Idempotent Review Event on Nnamdi Media Primary Calendar (Mobile Push + RSVP)
+// Idempotent Review Event on Nnamdi Media Primary Calendar with No-Op Skip
 // ---------------------------------------------------------------------------
 async function ensureReviewEvent(
   accessToken: string,
@@ -455,35 +478,46 @@ async function ensureReviewEvent(
   holdExpiresAt: string | null,
   currentState: HoldVisualState = "review",
   forceImmediatePush = false,
-): Promise<{ eventId: string | null; duplicatesRemoved: number; popupMinutes: number; immediatePush: boolean }> {
-  const dedupe = await findAndDedupeCalendarEvents(
-    accessToken,
-    adminCalendarId,
-    "family_hold_review",
-    externalEventId,
-  );
-
+  existingReviewEvent?: GoogleEvent | null,
+): Promise<{ eventId: string | null; popupMinutes: number; immediatePush: boolean }> {
   const safeTz = normalizeTimeZone(window.timezone);
   const cleanTitle = stripWorkflowPrefix(rawSummary);
   const popup = computeImmediatePopupMinutes(window.startsAt);
+  const activeState: HoldVisualState = forceImmediatePush ? "review" : currentState;
+  const targetSummary = formatStateSummary(activeState, cleanTitle);
+  const isFree = activeState === "maybe" || activeState === "no";
+  const targetTransparency = isFree ? "transparent" : "opaque";
+  const colorMap: Record<HoldVisualState, string> = {
+    review: "6",
+    locked: "2",
+    maybe: "5",
+    no: "8",
+    conflict: "11",
+  };
+  const targetColorId = colorMap[activeState];
 
-  if (dedupe.canonicalEventId) {
-    const activeState: HoldVisualState = forceImmediatePush ? "review" : currentState;
-    const isFree = activeState === "maybe" || activeState === "no";
-    const colorMap: Record<HoldVisualState, string> = {
-      review: "6",
-      locked: "2",
-      maybe: "5",
-      no: "8",
-      conflict: "11",
-    };
+  if (existingReviewEvent?.id) {
+    if (
+      !forceImmediatePush &&
+      existingReviewEvent.summary === targetSummary &&
+      (existingReviewEvent.transparency || "opaque") === targetTransparency &&
+      existingReviewEvent.colorId === targetColorId &&
+      sameTimestamp(existingReviewEvent.start?.dateTime, window.startsAt) &&
+      sameTimestamp(existingReviewEvent.end?.dateTime, window.endsAt)
+    ) {
+      return {
+        eventId: existingReviewEvent.id,
+        popupMinutes: popup.minutes,
+        immediatePush: popup.immediate,
+      };
+    }
 
     const patchBody: Record<string, unknown> = {
-      summary: formatStateSummary(activeState, cleanTitle),
+      summary: targetSummary,
       start: { dateTime: window.startsAt, timeZone: safeTz },
       end: { dateTime: window.endsAt, timeZone: safeTz },
-      transparency: isFree ? "transparent" : "opaque",
-      colorId: colorMap[activeState],
+      transparency: targetTransparency,
+      colorId: targetColorId,
       reminders: {
         useDefault: false,
         overrides: activeState === "review" ? [{ method: "popup", minutes: popup.minutes }] : [],
@@ -508,7 +542,7 @@ async function ensureReviewEvent(
 
     await googleCalendarFetch(
       accessToken,
-      `/calendars/${encodeURIComponent(adminCalendarId)}/events/${encodeURIComponent(dedupe.canonicalEventId)}?sendUpdates=none`,
+      `/calendars/${encodeURIComponent(adminCalendarId)}/events/${encodeURIComponent(existingReviewEvent.id)}?sendUpdates=none`,
       {
         method: "PATCH",
         body: JSON.stringify(patchBody),
@@ -516,8 +550,7 @@ async function ensureReviewEvent(
     ).catch(() => {});
 
     return {
-      eventId: dedupe.canonicalEventId,
-      duplicatesRemoved: dedupe.duplicatesRemoved,
+      eventId: existingReviewEvent.id,
       popupMinutes: popup.minutes,
       immediatePush: popup.immediate,
     };
@@ -580,7 +613,6 @@ async function ensureReviewEvent(
     console.error("Failed to create review event:", await res.text());
     return {
       eventId: null,
-      duplicatesRemoved: dedupe.duplicatesRemoved,
       popupMinutes: popup.minutes,
       immediatePush: popup.immediate,
     };
@@ -589,7 +621,6 @@ async function ensureReviewEvent(
   const created = await res.json();
   return {
     eventId: created.id || null,
-    duplicatesRemoved: dedupe.duplicatesRemoved,
     popupMinutes: popup.minutes,
     immediatePush: popup.immediate,
   };
@@ -616,19 +647,19 @@ async function patchReviewEventState(
 
   if (state === "locked") {
     patchBody.transparency = "opaque";
-    patchBody.colorId = "2"; // Sage Green
+    patchBody.colorId = "2";
     patchBody.reminders = { useDefault: false, overrides: [] };
   } else if (state === "maybe") {
-    patchBody.transparency = "transparent"; // Free
-    patchBody.colorId = "5"; // Banana Yellow
+    patchBody.transparency = "transparent";
+    patchBody.colorId = "5";
     patchBody.reminders = { useDefault: false, overrides: [] };
   } else if (state === "no") {
-    patchBody.transparency = "transparent"; // Free — stays on schedule with notifications off
-    patchBody.colorId = "8"; // Graphite
+    patchBody.transparency = "transparent";
+    patchBody.colorId = "8";
     patchBody.reminders = { useDefault: false, overrides: [] };
   } else if (state === "conflict") {
     patchBody.transparency = "opaque";
-    patchBody.colorId = "11"; // Tomato Red
+    patchBody.colorId = "11";
     patchBody.description =
       `ALERT: A confirmed client booking already holds this slot in SovereignEngine. ` +
       `Review your schedule before making changes.`;
@@ -652,25 +683,13 @@ async function deleteReviewEvent(
   accessToken: string,
   adminCalendarId: string,
   reviewEventId: string | null | undefined,
-  externalEventId: string,
+  prefetchedReview?: GoogleEvent | null,
 ): Promise<void> {
-  if (reviewEventId) {
+  const idToDelete = prefetchedReview?.id || reviewEventId;
+  if (idToDelete) {
     await googleCalendarFetch(
       accessToken,
-      `/calendars/${encodeURIComponent(adminCalendarId)}/events/${encodeURIComponent(reviewEventId)}?sendUpdates=none`,
-      { method: "DELETE" },
-    ).catch(() => {});
-  }
-  const dedupe = await findAndDedupeCalendarEvents(
-    accessToken,
-    adminCalendarId,
-    "family_hold_review",
-    externalEventId,
-  );
-  if (dedupe.canonicalEventId) {
-    await googleCalendarFetch(
-      accessToken,
-      `/calendars/${encodeURIComponent(adminCalendarId)}/events/${encodeURIComponent(dedupe.canonicalEventId)}?sendUpdates=none`,
+      `/calendars/${encodeURIComponent(adminCalendarId)}/events/${encodeURIComponent(idToDelete)}?sendUpdates=none`,
       { method: "DELETE" },
     ).catch(() => {});
   }
@@ -686,6 +705,7 @@ async function triggerPendingHoldNotifications(
   allResources: ResourceRow[],
 ): Promise<Record<string, unknown>> {
   const brandsLabel = allResources.map((r) => r.name).join(" & ") || "Nnamdi Media & Nfinity Studios";
+  const prefetched = await prefetchTaggedEvents(accessToken, adminCalendarId, "family_hold_review");
 
   const { data: rows, error } = await supabase
     .from("resource_blocks")
@@ -729,6 +749,7 @@ async function triggerPendingHoldNotifications(
       row.hold_expires_at,
       "review",
       true,
+      prefetched.byExternalId.get(row.external_event_id) || null,
     );
 
     if (review.eventId) {
@@ -750,7 +771,7 @@ async function triggerPendingHoldNotifications(
         : "Event is >28 days out (scheduled 24h before event start)",
     });
 
-    await sleep(150);
+    await sleep(120);
   }
 
   return {
@@ -768,29 +789,16 @@ async function syncReviewInviteResponses(
   accessToken: string,
   adminCalendarId: string,
   allResources: ResourceRow[],
+  prefetchedReviews: Map<string, GoogleEvent>,
+  prefetchedMirrors: Map<string, Map<string, GoogleEvent>>,
 ): Promise<Record<string, unknown>> {
-  const url =
-    `/calendars/${encodeURIComponent(adminCalendarId)}/events` +
-    `?privateExtendedProperty=${encodeURIComponent("sovereign_source=family_hold_review")}` +
-    `&singleEvents=true&maxResults=250` +
-    `&timeMin=${encodeURIComponent(new Date(Date.now() - 24 * 3600_000).toISOString())}`;
-
-  const res = await googleCalendarFetch(accessToken, url);
-  if (!res.ok) {
-    return { warning: `Could not list review events: ${res.status}` };
-  }
-
-  const data = await res.json();
-  const events: GoogleEvent[] = data.items || [];
   let sanctioned = 0;
   let releasedMaybe = 0;
   let releasedNo = 0;
   let conflicts = 0;
 
-  for (const ev of events) {
+  for (const [externalEventId, ev] of prefetchedReviews.entries()) {
     if (ev.status === "cancelled") continue;
-    const externalEventId = ev.extendedProperties?.private?.external_event_id;
-    if (!externalEventId) continue;
 
     const cleanTitle = stripWorkflowPrefix(
       ev.extendedProperties?.private?.original_summary || ev.summary,
@@ -839,7 +847,7 @@ async function syncReviewInviteResponses(
           await patchReviewEventState(accessToken, adminCalendarId, ev.id, "locked", cleanTitle);
           const window = parseEventWindow(ev);
           if (window) {
-            await upsertMirroredStudioEvents(
+            const mirrorRes = await upsertMirroredStudioEvents(
               accessToken,
               adminCalendarId,
               scopedResources,
@@ -848,7 +856,15 @@ async function syncReviewInviteResponses(
               window,
               (block.mirrored_calendar_events as MirroredCalendarRef[]) || [],
               "locked",
+              prefetchedMirrors,
             );
+            if (mirrorRes.refs.length > 0) {
+              await supabase
+                .from("resource_blocks")
+                .update({ mirrored_calendar_events: mirrorRes.refs })
+                .eq("block_source", "family_calendar")
+                .eq("external_event_id", externalEventId);
+            }
           }
         }
       }
@@ -871,6 +887,7 @@ async function syncReviewInviteResponses(
             window,
             (block.mirrored_calendar_events as MirroredCalendarRef[]) || [],
             "maybe",
+            prefetchedMirrors,
           );
         }
       }
@@ -893,6 +910,7 @@ async function syncReviewInviteResponses(
             window,
             (block.mirrored_calendar_events as MirroredCalendarRef[]) || [],
             "no",
+            prefetchedMirrors,
           );
         }
       }
@@ -1146,6 +1164,9 @@ async function syncFamilyCalendar(
   ownerResourceId: string,
   familyCalendarId: string,
   allResources: ResourceRow[],
+  prefetchedReviews: Map<string, GoogleEvent>,
+  prefetchedMirrors: Map<string, Map<string, GoogleEvent>>,
+  initialDuplicatesPurged: number,
   fullAudit = false,
 ): Promise<Record<string, unknown>> {
   const { data: channelRow } = await supabase
@@ -1168,7 +1189,6 @@ async function syncFamilyCalendar(
   let createdCount = 0;
   let updatedCount = 0;
   let clearedCount = 0;
-  let duplicatesPurged = 0;
   const mirrorErrors: string[] = [];
   const skippedFreeManifest: Array<Record<string, unknown>> = [];
   const activeManifest: Array<Record<string, unknown>> = [];
@@ -1201,8 +1221,20 @@ async function syncFamilyCalendar(
           .eq("block_source", "family_calendar")
           .eq("external_event_id", ev.id);
 
-        await deleteReviewEvent(accessToken, adminCalendarId, reviewEventId, ev.id);
-        await deleteMirroredStudioEvents(accessToken, adminCalendarId, mirroredRefs, targetResources, ev.id);
+        await deleteReviewEvent(
+          accessToken,
+          adminCalendarId,
+          reviewEventId,
+          prefetchedReviews.get(ev.id) || null,
+        );
+        await deleteMirroredStudioEvents(
+          accessToken,
+          adminCalendarId,
+          mirroredRefs,
+          targetResources,
+          ev.id,
+          prefetchedMirrors,
+        );
         clearedCount++;
       } else if (ev.status !== "cancelled") {
         skippedFreeManifest.push({
@@ -1234,8 +1266,8 @@ async function syncFamilyCalendar(
         window,
         existingRefs,
         visualState,
+        prefetchedMirrors,
       );
-      duplicatesPurged += mirrorResult.duplicatesRemoved;
       mirrorErrors.push(...mirrorResult.errors);
 
       const reviewResult = await ensureReviewEvent(
@@ -1248,8 +1280,8 @@ async function syncFamilyCalendar(
         null,
         visualState,
         false,
+        prefetchedReviews.get(ev.id) || null,
       );
-      duplicatesPurged += reviewResult.duplicatesRemoved;
 
       await supabase
         .from("resource_blocks")
@@ -1271,7 +1303,6 @@ async function syncFamilyCalendar(
         ends_at: window.endsAt,
         review_status: existingRows[0]?.review_status,
         nfinity_events_linked: mirrorResult.refs.length,
-        duplicates_purged: mirrorResult.duplicatesRemoved + reviewResult.duplicatesRemoved,
       });
       continue;
     }
@@ -1285,8 +1316,8 @@ async function syncFamilyCalendar(
       window,
       [],
       "review",
+      prefetchedMirrors,
     );
-    duplicatesPurged += mirrorResult.duplicatesRemoved;
     mirrorErrors.push(...mirrorResult.errors);
 
     const rowsToInsert = targetResourceIds.map((resourceId) => ({
@@ -1322,8 +1353,8 @@ async function syncFamilyCalendar(
       holdExpiresAt,
       "review",
       false,
+      prefetchedReviews.get(ev.id) || null,
     );
-    duplicatesPurged += reviewResult.duplicatesRemoved;
 
     if (reviewResult.eventId) {
       await supabase
@@ -1360,7 +1391,7 @@ async function syncFamilyCalendar(
     holds_created: createdCount,
     holds_reconciled: updatedCount,
     holds_cleared_free_or_deleted: clearedCount,
-    duplicate_calendar_events_purged: duplicatesPurged,
+    duplicate_calendar_events_purged: initialDuplicatesPurged,
     skipped_free_events: skippedFreeManifest,
     ...(mirrorErrors.length > 0 ? { mirror_errors: mirrorErrors } : {}),
     ...(fullAudit ? { active_family_holds: activeManifest } : {}),
@@ -1522,11 +1553,32 @@ serve(async (req: Request) => {
       });
     }
 
+    // Single-pass prefetch per calendar to stay well within Google's 600 QPM quota
+    let totalDuplicatesPurged = 0;
+    const reviewPrefetch = await prefetchTaggedEvents(accessToken, adminCalendarId, "family_hold_review");
+    totalDuplicatesPurged += reviewPrefetch.duplicatesRemoved;
+
+    const prefetchedMirrors = new Map<string, Map<string, GoogleEvent>>();
+    for (const res of allResources) {
+      if (!res.google_calendar_id || res.google_calendar_id.toLowerCase() === adminCalendarId.toLowerCase()) {
+        continue;
+      }
+      const mirrorPrefetch = await prefetchTaggedEvents(
+        accessToken,
+        res.google_calendar_id,
+        "family_calendar_mirror",
+      );
+      totalDuplicatesPurged += mirrorPrefetch.duplicatesRemoved;
+      prefetchedMirrors.set(res.google_calendar_id, mirrorPrefetch.byExternalId);
+    }
+
     const rsvpSummary = await syncReviewInviteResponses(
       supabase,
       accessToken,
       adminCalendarId,
       allResources,
+      reviewPrefetch.byExternalId,
+      prefetchedMirrors,
     );
 
     const familyResults: Record<string, unknown>[] = [];
@@ -1549,6 +1601,9 @@ serve(async (req: Request) => {
             res.id,
             fcId,
             allResources,
+            reviewPrefetch.byExternalId,
+            prefetchedMirrors,
+            totalDuplicatesPurged,
             fullAudit,
           ),
         );
