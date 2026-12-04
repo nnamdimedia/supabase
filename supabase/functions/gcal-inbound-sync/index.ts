@@ -18,7 +18,7 @@ interface GoogleEvent {
   status?: string;
   summary?: string;
   description?: string;
-  transparency?: string; // "opaque" (Busy) | "transparent" (Free)
+  transparency?: string;
   start?: { dateTime?: string; date?: string; timeZone?: string };
   end?: { dateTime?: string; date?: string; timeZone?: string };
   attendees?: Array<{
@@ -43,12 +43,25 @@ interface MirroredCalendarRef {
   event_id: string;
 }
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function normalizeTimeZone(rawTz?: string): string {
+  if (!rawTz) return DEFAULT_TIMEZONE;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: rawTz });
+    return rawTz;
+  } catch {
+    return DEFAULT_TIMEZONE;
+  }
+}
+
 async function googleCalendarFetch(
   accessToken: string,
   path: string,
   init: RequestInit = {},
+  attempt = 0,
 ): Promise<Response> {
-  return await fetch(`https://www.googleapis.com/calendar/v3${path}`, {
+  const res = await fetch(`https://www.googleapis.com/calendar/v3${path}`, {
     ...init,
     headers: {
       Authorization: `Bearer ${accessToken}`,
@@ -56,11 +69,25 @@ async function googleCalendarFetch(
       ...(init.headers || {}),
     },
   });
+
+  if ((res.status === 429 || res.status === 403) && attempt < 4) {
+    const bodyText = await res.clone().text();
+    if (
+      res.status === 429 ||
+      bodyText.includes("rateLimitExceeded") ||
+      bodyText.includes("userRateLimitExceeded")
+    ) {
+      await sleep(500 * Math.pow(2, attempt));
+      return googleCalendarFetch(accessToken, path, init, attempt + 1);
+    }
+  }
+
+  return res;
 }
 
 function parseEventWindow(ev: GoogleEvent): { startsAt: string; endsAt: string; timezone: string } | null {
   if (!ev.start || !ev.end) return null;
-  const tz = ev.start.timeZone || DEFAULT_TIMEZONE;
+  const tz = normalizeTimeZone(ev.start.timeZone);
 
   if (ev.start.dateTime && ev.end.dateTime) {
     return {
@@ -82,16 +109,17 @@ function parseEventWindow(ev: GoogleEvent): { startsAt: string; endsAt: string; 
 }
 
 function formatReadableWindow(startsAtIso: string, endsAtIso: string, tz = DEFAULT_TIMEZONE): string {
+  const safeTz = normalizeTimeZone(tz);
   const start = new Date(startsAtIso);
   const end = new Date(endsAtIso);
   const dateFmt = new Intl.DateTimeFormat("en-US", {
-    timeZone: tz,
+    timeZone: safeTz,
     weekday: "short",
     month: "short",
     day: "numeric",
   });
   const timeFmt = new Intl.DateTimeFormat("en-US", {
-    timeZone: tz,
+    timeZone: safeTz,
     hour: "numeric",
     minute: "2-digit",
   });
@@ -152,8 +180,9 @@ async function upsertMirroredStudioEvents(
   window: { startsAt: string; endsAt: string; timezone: string },
   existingRefs: MirroredCalendarRef[],
   isMaybe = false,
-): Promise<{ refs: MirroredCalendarRef[]; duplicatesRemoved: number }> {
+): Promise<{ refs: MirroredCalendarRef[]; duplicatesRemoved: number; errors: string[] }> {
   const updatedRefs: MirroredCalendarRef[] = [];
+  const errors: string[] = [];
   let totalDuplicatesRemoved = 0;
 
   for (const res of targetResources) {
@@ -161,7 +190,6 @@ async function upsertMirroredStudioEvents(
       continue;
     }
 
-    // Check live Google Calendar first so concurrent webhooks never create duplicate [FAMILY HOLD] events
     const dedupe = await findAndDedupeCalendarEvents(
       accessToken,
       res.google_calendar_id,
@@ -175,11 +203,12 @@ async function upsertMirroredStudioEvents(
       existingRefs.find((r) => r.google_calendar_id === res.google_calendar_id)?.event_id ||
       null;
 
+    const safeTz = normalizeTimeZone(window.timezone);
     const body = {
       summary: isMaybe ? `[MAYBE - FAMILY] ${summary}` : `[FAMILY HOLD] ${summary}`,
-      description: `Mirrored automatically from Family Calendar via SovereignEngine (${formatReadableWindow(window.startsAt, window.endsAt, window.timezone)}).`,
-      start: { dateTime: window.startsAt, timeZone: window.timezone },
-      end: { dateTime: window.endsAt, timeZone: window.timezone },
+      description: `Mirrored automatically from Family Calendar via SovereignEngine (${formatReadableWindow(window.startsAt, window.endsAt, safeTz)}).`,
+      start: { dateTime: window.startsAt, timeZone: safeTz },
+      end: { dateTime: window.endsAt, timeZone: safeTz },
       transparency: isMaybe ? "transparent" : "opaque",
       colorId: isMaybe ? "5" : "6",
       reminders: { useDefault: false, overrides: [] },
@@ -203,6 +232,7 @@ async function upsertMirroredStudioEvents(
           google_calendar_id: res.google_calendar_id,
           event_id: existingId,
         });
+        await sleep(150);
         continue;
       }
     }
@@ -223,14 +253,15 @@ async function upsertMirroredStudioEvents(
         });
       }
     } else {
-      console.error(
-        `Failed mirroring event to ${res.name} (${res.google_calendar_id}):`,
-        await createRes.text(),
-      );
+      const errDetail = await createRes.text();
+      console.error(`Failed mirroring event "${summary}" (${externalEventId}) to ${res.name}:`, errDetail);
+      errors.push(`${summary} (${externalEventId}) -> ${res.name}: ${createRes.status} ${errDetail}`);
     }
+
+    await sleep(150);
   }
 
-  return { refs: updatedRefs, duplicatesRemoved: totalDuplicatesRemoved };
+  return { refs: updatedRefs, duplicatesRemoved: totalDuplicatesRemoved, errors };
 }
 
 async function deleteMirroredStudioEvents(
@@ -293,10 +324,11 @@ async function ensureReviewEvent(
     return { eventId: dedupe.canonicalEventId, duplicatesRemoved: dedupe.duplicatesRemoved };
   }
 
+  const safeTz = normalizeTimeZone(window.timezone);
   const title = ev.summary?.trim() || "Family Calendar Event";
   const expiryLabel = holdExpiresAt
     ? new Intl.DateTimeFormat("en-US", {
-        timeZone: window.timezone,
+        timeZone: safeTz,
         month: "short",
         day: "numeric",
         hour: "numeric",
@@ -308,14 +340,14 @@ async function ensureReviewEvent(
     summary: `[REVIEW HOLD] ${title}`,
     description: [
       `Family calendar hold mirrored across Charles Nnamdi & Nfinity Studios.`,
-      `Window: ${formatReadableWindow(window.startsAt, window.endsAt, window.timezone)}`,
+      `Window: ${formatReadableWindow(window.startsAt, window.endsAt, safeTz)}`,
       `Auto-releases to MAYBE at: ${expiryLabel} (paused automatically if you are on a confirmed shoot).`,
       ``,
       `• Set Response to YES to lock both calendars permanently.`,
       `• Set Response to MAYBE or NO to reopen availability now.`,
     ].join("\n"),
-    start: { dateTime: window.startsAt, timeZone: window.timezone },
-    end: { dateTime: window.endsAt, timeZone: window.timezone },
+    start: { dateTime: window.startsAt, timeZone: safeTz },
+    end: { dateTime: window.endsAt, timeZone: safeTz },
     transparency: "opaque",
     attendees: [
       {
@@ -364,8 +396,9 @@ async function patchReviewEventState(
   const patchBody: Record<string, unknown> = {};
 
   if (window) {
-    patchBody.start = { dateTime: window.startsAt, timeZone: window.timezone };
-    patchBody.end = { dateTime: window.endsAt, timeZone: window.timezone };
+    const safeTz = normalizeTimeZone(window.timezone);
+    patchBody.start = { dateTime: window.startsAt, timeZone: safeTz };
+    patchBody.end = { dateTime: window.endsAt, timeZone: safeTz };
   }
 
   if (state === "locked") {
@@ -797,6 +830,7 @@ async function syncFamilyCalendar(
   let updatedCount = 0;
   let clearedCount = 0;
   let duplicatesPurged = 0;
+  const mirrorErrors: string[] = [];
   const skippedFreeManifest: Array<Record<string, unknown>> = [];
   const activeManifest: Array<Record<string, unknown>> = [];
 
@@ -864,6 +898,7 @@ async function syncFamilyCalendar(
         isMaybe,
       );
       duplicatesPurged += mirrorResult.duplicatesRemoved;
+      mirrorErrors.push(...mirrorResult.errors);
 
       const reviewResult = await ensureReviewEvent(accessToken, ev, window, null);
       duplicatesPurged += reviewResult.duplicatesRemoved;
@@ -891,6 +926,7 @@ async function syncFamilyCalendar(
         starts_at: window.startsAt,
         ends_at: window.endsAt,
         review_status: existingRows[0]?.review_status,
+        nfinity_events_linked: mirrorResult.refs.length,
         duplicates_purged: mirrorResult.duplicatesRemoved + reviewResult.duplicatesRemoved,
       });
       continue;
@@ -906,6 +942,7 @@ async function syncFamilyCalendar(
       false,
     );
     duplicatesPurged += mirrorResult.duplicatesRemoved;
+    mirrorErrors.push(...mirrorResult.errors);
 
     const rowsToInsert = targetResourceIds.map((resourceId) => ({
       resource_id: resourceId,
@@ -948,6 +985,7 @@ async function syncFamilyCalendar(
       starts_at: window.startsAt,
       ends_at: window.endsAt,
       review_status: "pending_review",
+      nfinity_events_linked: mirrorResult.refs.length,
     });
   }
 
@@ -967,6 +1005,7 @@ async function syncFamilyCalendar(
     holds_cleared_free_or_deleted: clearedCount,
     duplicate_calendar_events_purged: duplicatesPurged,
     skipped_free_events: skippedFreeManifest,
+    ...(mirrorErrors.length > 0 ? { mirror_errors: mirrorErrors } : {}),
     ...(fullAudit ? { active_family_holds: activeManifest } : {}),
   };
 }
