@@ -18,7 +18,7 @@ interface GoogleEvent {
   status?: string;
   summary?: string;
   description?: string;
-  transparency?: string; // "opaque" (Busy) | "transparent" (Free)
+  transparency?: string;
   start?: { dateTime?: string; date?: string; timeZone?: string };
   end?: { dateTime?: string; date?: string; timeZone?: string };
   attendees?: Array<{
@@ -30,14 +30,19 @@ interface GoogleEvent {
   };
 }
 
-interface FamilyCalendarConfig {
-  calendar_id: string;
-  label?: string;
+interface ResourceRow {
+  id: string;
+  name: string;
+  google_calendar_id: string | null;
+  metadata: Record<string, unknown> | null;
 }
 
-// ---------------------------------------------------------------------------
-// 1. Google Calendar API Helper (Reuses ../_shared/google-auth.ts)
-// ---------------------------------------------------------------------------
+interface MirroredCalendarRef {
+  resource_id: string;
+  google_calendar_id: string;
+  event_id: string;
+}
+
 async function googleCalendarFetch(
   accessToken: string,
   path: string,
@@ -53,9 +58,6 @@ async function googleCalendarFetch(
   });
 }
 
-// ---------------------------------------------------------------------------
-// 2. Date & Window Formatting Helpers
-// ---------------------------------------------------------------------------
 function parseEventWindow(ev: GoogleEvent): { startsAt: string; endsAt: string; timezone: string } | null {
   if (!ev.start || !ev.end) return null;
   const tz = ev.start.timeZone || DEFAULT_TIMEZONE;
@@ -68,7 +70,6 @@ function parseEventWindow(ev: GoogleEvent): { startsAt: string; endsAt: string; 
     };
   }
 
-  // All-day event (YYYY-MM-DD)
   if (ev.start.date && ev.end.date) {
     return {
       startsAt: `${ev.start.date}T00:00:00-05:00`,
@@ -97,10 +98,95 @@ function formatReadableWindow(startsAtIso: string, endsAtIso: string, tz = DEFAU
   return `${dateFmt.format(start)} • ${timeFmt.format(start)} – ${timeFmt.format(end)}`;
 }
 
-// ---------------------------------------------------------------------------
-// 3. System Attendee Invite Management (Native Mobile Yes / Maybe / No)
-// ---------------------------------------------------------------------------
-async function createReviewInvite(
+async function upsertMirroredStudioEvents(
+  accessToken: string,
+  targetResources: ResourceRow[],
+  externalEventId: string,
+  summary: string,
+  window: { startsAt: string; endsAt: string; timezone: string },
+  existingRefs: MirroredCalendarRef[],
+  isMaybe = false,
+): Promise<MirroredCalendarRef[]> {
+  const updatedRefs: MirroredCalendarRef[] = [];
+
+  for (const res of targetResources) {
+    if (!res.google_calendar_id || res.google_calendar_id.toLowerCase() === ADMIN_CALENDAR_EMAIL.toLowerCase()) {
+      continue;
+    }
+
+    const existing = existingRefs.find((r) => r.google_calendar_id === res.google_calendar_id);
+    const body = {
+      summary: isMaybe ? `[MAYBE - FAMILY] ${summary}` : `[FAMILY HOLD] ${summary}`,
+      description: `Mirrored automatically from Family Calendar via SovereignEngine (${formatReadableWindow(window.startsAt, window.endsAt, window.timezone)}).`,
+      start: { dateTime: window.startsAt, timeZone: window.timezone },
+      end: { dateTime: window.endsAt, timeZone: window.timezone },
+      transparency: isMaybe ? "transparent" : "opaque",
+      colorId: isMaybe ? "5" : "6",
+      reminders: { useDefault: false, overrides: [] },
+      extendedProperties: {
+        private: {
+          sovereign_source: "family_calendar_mirror",
+          external_event_id: externalEventId,
+        },
+      },
+    };
+
+    if (existing?.event_id) {
+      const patchRes = await googleCalendarFetch(
+        accessToken,
+        `/calendars/${encodeURIComponent(res.google_calendar_id)}/events/${encodeURIComponent(existing.event_id)}?sendUpdates=none`,
+        { method: "PATCH", body: JSON.stringify(body) },
+      );
+      if (patchRes.ok) {
+        updatedRefs.push(existing);
+        continue;
+      }
+    }
+
+    const createRes = await googleCalendarFetch(
+      accessToken,
+      `/calendars/${encodeURIComponent(res.google_calendar_id)}/events?sendUpdates=none`,
+      { method: "POST", body: JSON.stringify(body) },
+    );
+
+    if (createRes.ok) {
+      const created = await createRes.json();
+      if (created.id) {
+        updatedRefs.push({
+          resource_id: res.id,
+          google_calendar_id: res.google_calendar_id,
+          event_id: created.id,
+        });
+      }
+    } else {
+      console.error(
+        `Failed mirroring event to ${res.name} (${res.google_calendar_id}):`,
+        await createRes.text(),
+      );
+    }
+  }
+
+  return updatedRefs;
+}
+
+async function deleteMirroredStudioEvents(
+  accessToken: string,
+  refs: MirroredCalendarRef[],
+): Promise<void> {
+  for (const ref of refs) {
+    if (!ref.google_calendar_id || !ref.event_id) continue;
+    const res = await googleCalendarFetch(
+      accessToken,
+      `/calendars/${encodeURIComponent(ref.google_calendar_id)}/events/${encodeURIComponent(ref.event_id)}?sendUpdates=none`,
+      { method: "DELETE" },
+    );
+    if (!res.ok && res.status !== 404 && res.status !== 410) {
+      console.error(`Failed deleting mirrored event ${ref.event_id}:`, await res.text());
+    }
+  }
+}
+
+async function createReviewEvent(
   accessToken: string,
   ev: GoogleEvent,
   window: { startsAt: string; endsAt: string; timezone: string },
@@ -120,12 +206,12 @@ async function createReviewInvite(
   const payload = {
     summary: `[REVIEW HOLD] ${title}`,
     description: [
-      `Family calendar hold placed across Nnamdi Media & Nfinity Studios.`,
+      `Family calendar hold mirrored across Charles Nnamdi & Nfinity Studios.`,
       `Window: ${formatReadableWindow(window.startsAt, window.endsAt, window.timezone)}`,
       `Auto-releases to MAYBE at: ${expiryLabel} (paused automatically if you are on a confirmed shoot).`,
       ``,
-      `• Tap YES to lock both calendars permanently.`,
-      `• Tap MAYBE or NO to reopen booking availability now (you can tap YES later to re-lock).`,
+      `• Set Response to YES to lock both calendars permanently.`,
+      `• Set Response to MAYBE or NO to reopen availability now.`,
     ].join("\n"),
     start: { dateTime: window.startsAt, timeZone: window.timezone },
     end: { dateTime: window.endsAt, timeZone: window.timezone },
@@ -151,7 +237,7 @@ async function createReviewInvite(
 
   const res = await googleCalendarFetch(
     accessToken,
-    `/calendars/primary/events?sendUpdates=all`,
+    `/calendars/${encodeURIComponent(ADMIN_CALENDAR_EMAIL)}/events?sendUpdates=none`,
     {
       method: "POST",
       body: JSON.stringify(payload),
@@ -159,7 +245,7 @@ async function createReviewInvite(
   );
 
   if (!res.ok) {
-    console.error("Failed to create review invite:", await res.text());
+    console.error("Failed to create review event:", await res.text());
     return null;
   }
 
@@ -167,7 +253,7 @@ async function createReviewInvite(
   return created.id || null;
 }
 
-async function patchReviewInviteState(
+async function patchReviewEventState(
   accessToken: string,
   reviewEventId: string,
   state: "locked" | "maybe" | "conflict" | "time_updated",
@@ -184,17 +270,17 @@ async function patchReviewInviteState(
   if (state === "locked") {
     patchBody.summary = `[LOCKED] ${originalSummary}`;
     patchBody.transparency = "opaque";
-    patchBody.colorId = "2"; // Sage Green
+    patchBody.colorId = "2";
     patchBody.reminders = { useDefault: false, overrides: [] };
   } else if (state === "maybe") {
     patchBody.summary = `[MAYBE] ${originalSummary}`;
-    patchBody.transparency = "transparent"; // Free on calendar; tap YES later to re-lock
-    patchBody.colorId = "5"; // Banana Yellow
+    patchBody.transparency = "transparent";
+    patchBody.colorId = "5";
     patchBody.reminders = { useDefault: false, overrides: [] };
   } else if (state === "conflict") {
     patchBody.summary = `[CONFLICT - CLIENT BOOKED] ${originalSummary}`;
     patchBody.transparency = "opaque";
-    patchBody.colorId = "11"; // Tomato Red
+    patchBody.colorId = "11";
     patchBody.description =
       `ALERT: A confirmed client booking already holds this slot in SovereignEngine. ` +
       `Review your schedule before making changes.`;
@@ -206,7 +292,7 @@ async function patchReviewInviteState(
 
   const res = await googleCalendarFetch(
     accessToken,
-    `/calendars/primary/events/${encodeURIComponent(reviewEventId)}?sendUpdates=none`,
+    `/calendars/${encodeURIComponent(ADMIN_CALENDAR_EMAIL)}/events/${encodeURIComponent(reviewEventId)}?sendUpdates=none`,
     {
       method: "PATCH",
       body: JSON.stringify(patchBody),
@@ -214,37 +300,35 @@ async function patchReviewInviteState(
   );
 
   if (!res.ok) {
-    console.error(`Failed to patch review invite ${reviewEventId} (${state}):`, await res.text());
+    console.error(`Failed to patch review event ${reviewEventId} (${state}):`, await res.text());
   }
 }
 
-async function deleteReviewInvite(accessToken: string, reviewEventId: string): Promise<void> {
+async function deleteReviewEvent(accessToken: string, reviewEventId: string): Promise<void> {
   const res = await googleCalendarFetch(
     accessToken,
-    `/calendars/primary/events/${encodeURIComponent(reviewEventId)}?sendUpdates=all`,
+    `/calendars/${encodeURIComponent(ADMIN_CALENDAR_EMAIL)}/events/${encodeURIComponent(reviewEventId)}?sendUpdates=none`,
     { method: "DELETE" },
   );
   if (!res.ok && res.status !== 404 && res.status !== 410) {
-    console.error(`Failed to delete review invite ${reviewEventId}:`, await res.text());
+    console.error(`Failed to delete review event ${reviewEventId}:`, await res.text());
   }
 }
 
-// ---------------------------------------------------------------------------
-// 4. Sync Mobile RSVP Responses (Yes / Maybe / No) & Auto-Released Maybe Events
-// ---------------------------------------------------------------------------
 async function syncReviewInviteResponses(
   supabase: SupabaseClient,
   accessToken: string,
+  allResources: ResourceRow[],
 ): Promise<Record<string, unknown>> {
   const url =
-    `/calendars/primary/events` +
+    `/calendars/${encodeURIComponent(ADMIN_CALENDAR_EMAIL)}/events` +
     `?privateExtendedProperty=${encodeURIComponent("sovereign_source=family_hold_review")}` +
     `&singleEvents=true&maxResults=250` +
     `&timeMin=${encodeURIComponent(new Date(Date.now() - 24 * 3600_000).toISOString())}`;
 
   const res = await googleCalendarFetch(accessToken, url);
   if (!res.ok) {
-    return { warning: `Could not list review invites: ${res.status}` };
+    return { warning: `Could not list review events: ${res.status}` };
   }
 
   const data = await res.json();
@@ -273,14 +357,15 @@ async function syncReviewInviteResponses(
 
     const { data: existingBlocks } = await supabase
       .from("resource_blocks")
-      .select("id, review_status")
+      .select("id, review_status, summary, mirrored_calendar_events")
       .eq("block_source", "family_calendar")
       .eq("external_event_id", externalEventId)
       .limit(1);
 
-    const currentStatus = existingBlocks?.[0]?.review_status;
+    const block = existingBlocks?.[0];
+    if (!block) continue;
 
-    if (rsvp === "accepted" && currentStatus !== "sanctioned" && currentStatus !== "conflict_client_booked") {
+    if (rsvp === "accepted" && block.review_status !== "sanctioned" && block.review_status !== "conflict_client_booked") {
       const { data: outcomeData, error } = await supabase.rpc("review_family_hold", {
         p_external_event_id: externalEventId,
         p_decision: "sanction",
@@ -288,16 +373,28 @@ async function syncReviewInviteResponses(
       if (!error && outcomeData) {
         if (outcomeData.outcome === "conflict_client_booked") {
           conflicts++;
-          await patchReviewInviteState(accessToken, ev.id, "conflict", originalSummary);
+          await patchReviewEventState(accessToken, ev.id, "conflict", originalSummary);
         } else {
           sanctioned++;
-          await patchReviewInviteState(accessToken, ev.id, "locked", originalSummary);
+          await patchReviewEventState(accessToken, ev.id, "locked", originalSummary);
+          const window = parseEventWindow(ev);
+          if (window) {
+            await upsertMirroredStudioEvents(
+              accessToken,
+              allResources,
+              externalEventId,
+              originalSummary,
+              window,
+              (block.mirrored_calendar_events as MirroredCalendarRef[]) || [],
+              false,
+            );
+          }
         }
       }
     } else if (
       (rsvp === "tentative" || rsvp === "declined") &&
-      currentStatus !== "manual_released_maybe" &&
-      currentStatus !== "auto_released_maybe"
+      block.review_status !== "manual_released_maybe" &&
+      block.review_status !== "auto_released_maybe"
     ) {
       const decision = rsvp === "tentative" ? "maybe" : "release";
       const { error } = await supabase.rpc("review_family_hold", {
@@ -306,31 +403,59 @@ async function syncReviewInviteResponses(
       });
       if (!error) {
         releasedMaybe++;
-        await patchReviewInviteState(accessToken, ev.id, "maybe", originalSummary);
+        await patchReviewEventState(accessToken, ev.id, "maybe", originalSummary);
+        const window = parseEventWindow(ev);
+        if (window) {
+          await upsertMirroredStudioEvents(
+            accessToken,
+            allResources,
+            externalEventId,
+            originalSummary,
+            window,
+            (block.mirrored_calendar_events as MirroredCalendarRef[]) || [],
+            true,
+          );
+        }
       }
     }
   }
 
-  // Reconcile any holds auto-released by pg_cron (auto_released_maybe) onto their Google Calendar invite
   const { data: autoReleasedRows } = await supabase
     .from("resource_blocks")
-    .select("external_event_id, summary, review_calendar_event_id")
+    .select("external_event_id, summary, review_calendar_event_id, mirrored_calendar_events")
     .eq("block_source", "family_calendar")
     .eq("review_status", "auto_released_maybe")
-    .not("review_calendar_event_id", "is", null)
     .is("reason", null);
 
   const reconciledIds = new Set<string>();
   for (const row of autoReleasedRows || []) {
-    if (!row.review_calendar_event_id || reconciledIds.has(row.external_event_id)) continue;
+    if (reconciledIds.has(row.external_event_id)) continue;
     reconciledIds.add(row.external_event_id);
 
-    await patchReviewInviteState(
-      accessToken,
-      row.review_calendar_event_id,
-      "maybe",
-      row.summary || "Family Calendar Event",
-    );
+    if (row.review_calendar_event_id) {
+      await patchReviewEventState(
+        accessToken,
+        row.review_calendar_event_id,
+        "maybe",
+        row.summary || "Family Calendar Event",
+      );
+    }
+
+    const refs = (row.mirrored_calendar_events as MirroredCalendarRef[]) || [];
+    for (const ref of refs) {
+      await googleCalendarFetch(
+        accessToken,
+        `/calendars/${encodeURIComponent(ref.google_calendar_id)}/events/${encodeURIComponent(ref.event_id)}?sendUpdates=none`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            summary: `[MAYBE - FAMILY] ${row.summary || "Family Hold"}`,
+            transparency: "transparent",
+            colorId: "5",
+          }),
+        },
+      );
+    }
 
     await supabase
       .from("resource_blocks")
@@ -347,36 +472,117 @@ async function syncReviewInviteResponses(
   };
 }
 
-// ---------------------------------------------------------------------------
-// 5. Incremental Sync for Wife's Shared Family Calendar
-// ---------------------------------------------------------------------------
-async function resolveTargetResourceIds(
+async function registerAllCalendarWatches(
   supabase: SupabaseClient,
-  ownerResourceId: string,
-): Promise<string[]> {
-  const ids = new Set<string>([ownerResourceId]);
+  accessToken: string,
+  allResources: ResourceRow[],
+): Promise<Record<string, unknown>> {
+  const webhookAddress = `${SUPABASE_URL}/functions/v1/gcal-inbound-sync`;
+  const targets: Array<{ resource_id: string; calendar_id: string }> = [];
+  const seen = new Set<string>();
 
-  const { data: deps } = await supabase
-    .from("resource_dependencies")
-    .select("source_resource_id, target_resource_id")
-    .eq("is_active", true)
-    .or(`source_resource_id.eq.${ownerResourceId},target_resource_id.eq.${ownerResourceId}`);
-
-  for (const dep of deps || []) {
-    ids.add(dep.source_resource_id);
-    ids.add(dep.target_resource_id);
+  for (const res of allResources) {
+    if (res.google_calendar_id && !seen.has(res.google_calendar_id)) {
+      seen.add(res.google_calendar_id);
+      targets.push({ resource_id: res.id, calendar_id: res.google_calendar_id });
+    }
+    const familyList = Array.isArray(res.metadata?.family_calendars)
+      ? (res.metadata!.family_calendars as Array<{ calendar_id?: string } | string>)
+      : [];
+    for (const entry of familyList) {
+      const calId = typeof entry === "string" ? entry : entry?.calendar_id;
+      if (calId && calId !== "HER_CALENDAR_ID@gmail.com" && !seen.has(calId)) {
+        seen.add(calId);
+        targets.push({ resource_id: res.id, calendar_id: calId });
+      }
+    }
   }
 
-  const { data: activeResources } = await supabase
-    .from("resources")
-    .select("id")
-    .eq("is_active", true);
+  const results: Record<string, unknown>[] = [];
+  const threeDaysFromNow = Date.now() + 3 * 24 * 3600_000;
 
-  for (const r of activeResources || []) {
-    ids.add(r.id);
+  for (const t of targets) {
+    const { data: existing } = await supabase
+      .from("google_calendar_channels")
+      .select("id, channel_id, google_resource_id, expires_at")
+      .eq("google_calendar_id", t.calendar_id)
+      .maybeSingle();
+
+    const expiresMs = existing?.expires_at ? new Date(existing.expires_at).getTime() : 0;
+    if (existing?.id && expiresMs > threeDaysFromNow) {
+      results.push({
+        calendar_id: t.calendar_id,
+        status: "valid",
+        expires_at: existing.expires_at,
+      });
+      continue;
+    }
+
+    if (existing?.channel_id && existing?.google_resource_id) {
+      await googleCalendarFetch(accessToken, `/channels/stop`, {
+        method: "POST",
+        body: JSON.stringify({
+          id: existing.channel_id,
+          resourceId: existing.google_resource_id,
+        }),
+      }).catch(() => {});
+    }
+
+    const newChannelId = crypto.randomUUID();
+    const watchRes = await googleCalendarFetch(
+      accessToken,
+      `/calendars/${encodeURIComponent(t.calendar_id)}/events/watch`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          id: newChannelId,
+          type: "web_hook",
+          address: webhookAddress,
+          params: { ttl: "2592000" },
+        }),
+      },
+    );
+
+    if (!watchRes.ok) {
+      const errText = await watchRes.text();
+      results.push({ calendar_id: t.calendar_id, status: "watch_failed", error: errText });
+      continue;
+    }
+
+    const watchData = await watchRes.json();
+    const expiresAtIso = watchData.expiration
+      ? new Date(Number(watchData.expiration)).toISOString()
+      : new Date(Date.now() + 7 * 24 * 3600_000).toISOString();
+
+    if (existing?.id) {
+      await supabase
+        .from("google_calendar_channels")
+        .update({
+          channel_id: newChannelId,
+          google_resource_id: watchData.resourceId || null,
+          expires_at: expiresAtIso,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", existing.id);
+    } else {
+      await supabase.from("google_calendar_channels").insert({
+        resource_id: t.resource_id,
+        google_calendar_id: t.calendar_id,
+        channel_id: newChannelId,
+        google_resource_id: watchData.resourceId || null,
+        expires_at: expiresAtIso,
+      });
+    }
+
+    results.push({
+      calendar_id: t.calendar_id,
+      status: "registered",
+      channel_id: newChannelId,
+      expires_at: expiresAtIso,
+    });
   }
 
-  return Array.from(ids);
+  return { channels: results };
 }
 
 async function fetchIncrementalEvents(
@@ -410,7 +616,6 @@ async function fetchIncrementalEvents(
       `/calendars/${encodeURIComponent(calendarId)}/events?${params.toString()}`,
     );
 
-    // 410 Gone means Google expired the syncToken -> perform clean full window sync
     if (res.status === 410 && activeSyncToken) {
       activeSyncToken = null;
       pageToken = undefined;
@@ -444,8 +649,8 @@ async function fetchIncrementalEvents(
 async function syncFamilyCalendar(
   supabase: SupabaseClient,
   accessToken: string,
-  ownerResourceId: string,
   familyCalendarId: string,
+  allResources: ResourceRow[],
 ): Promise<Record<string, unknown>> {
   const { data: channelRow } = await supabase
     .from("google_calendar_channels")
@@ -459,27 +664,31 @@ async function syncFamilyCalendar(
     channelRow?.sync_token || null,
   );
 
-  const targetResourceIds = await resolveTargetResourceIds(supabase, ownerResourceId);
+  const targetResourceIds = allResources.map((r) => r.id);
   let createdCount = 0;
   let updatedCount = 0;
   let clearedCount = 0;
+  let skippedFreeCount = 0;
+  const insertErrors: string[] = [];
 
   for (const ev of events) {
     if (!ev.id) continue;
-    if (ev.extendedProperties?.private?.sovereign_booking_id) continue;
+    const priv = ev.extendedProperties?.private || {};
+    if (priv.sovereign_booking_id || priv.sovereign_source) continue;
 
     const { data: existingRows } = await supabase
       .from("resource_blocks")
-      .select("id, resource_id, status, review_status, review_calendar_event_id")
+      .select("id, resource_id, status, review_status, review_calendar_event_id, mirrored_calendar_events")
       .eq("block_source", "family_calendar")
       .eq("external_event_id", ev.id);
 
     const isDeletedOrFree = ev.status === "cancelled" || ev.transparency === "transparent";
 
-    // Rule: Deleted or marked "Free" -> immediately remove holds from NMC & Nfinity
     if (isDeletedOrFree) {
       if (existingRows && existingRows.length > 0) {
         const reviewEventId = existingRows.find((r) => r.review_calendar_event_id)?.review_calendar_event_id;
+        const mirroredRefs = (existingRows[0]?.mirrored_calendar_events as MirroredCalendarRef[]) || [];
+
         await supabase
           .from("resource_blocks")
           .update({
@@ -491,9 +700,12 @@ async function syncFamilyCalendar(
           .eq("external_event_id", ev.id);
 
         if (reviewEventId) {
-          await deleteReviewInvite(accessToken, reviewEventId);
+          await deleteReviewEvent(accessToken, reviewEventId);
         }
+        await deleteMirroredStudioEvents(accessToken, mirroredRefs);
         clearedCount++;
+      } else {
+        skippedFreeCount++;
       }
       continue;
     }
@@ -505,24 +717,49 @@ async function syncFamilyCalendar(
 
     if (existingRows && existingRows.length > 0) {
       const reviewEventId = existingRows.find((r) => r.review_calendar_event_id)?.review_calendar_event_id;
+      const existingRefs = (existingRows[0]?.mirrored_calendar_events as MirroredCalendarRef[]) || [];
+      const isMaybe =
+        existingRows[0]?.review_status === "auto_released_maybe" ||
+        existingRows[0]?.review_status === "manual_released_maybe";
+
+      const mirroredRefs = await upsertMirroredStudioEvents(
+        accessToken,
+        allResources,
+        ev.id,
+        summary,
+        window,
+        existingRefs,
+        isMaybe,
+      );
+
       await supabase
         .from("resource_blocks")
         .update({
           blocked_range: blockedRange,
           summary,
           timezone: window.timezone,
+          mirrored_calendar_events: mirroredRefs,
         })
         .eq("block_source", "family_calendar")
         .eq("external_event_id", ev.id);
 
       if (reviewEventId) {
-        await patchReviewInviteState(accessToken, reviewEventId, "time_updated", summary, window);
+        await patchReviewEventState(accessToken, reviewEventId, "time_updated", summary, window);
       }
       updatedCount++;
       continue;
     }
 
-    // Net-new Busy event -> insert pending_review holds across NMC & Nfinity
+    const mirroredRefs = await upsertMirroredStudioEvents(
+      accessToken,
+      allResources,
+      ev.id,
+      summary,
+      window,
+      [],
+      false,
+    );
+
     const rowsToInsert = targetResourceIds.map((resourceId) => ({
       resource_id: resourceId,
       block_source: "family_calendar",
@@ -532,6 +769,7 @@ async function syncFamilyCalendar(
       summary,
       external_event_id: ev.id,
       timezone: window.timezone,
+      mirrored_calendar_events: mirroredRefs,
     }));
 
     const { data: insertedRows, error: insertError } = await supabase
@@ -541,11 +779,13 @@ async function syncFamilyCalendar(
 
     if (insertError) {
       console.error(`Failed inserting family hold for ${ev.id}:`, insertError);
+      insertErrors.push(`${ev.id}: ${insertError.message}`);
+      await deleteMirroredStudioEvents(accessToken, mirroredRefs);
       continue;
     }
 
     const holdExpiresAt = insertedRows?.[0]?.hold_expires_at || null;
-    const reviewEventId = await createReviewInvite(accessToken, ev, window, holdExpiresAt);
+    const reviewEventId = await createReviewEvent(accessToken, ev, window, holdExpiresAt);
 
     if (reviewEventId) {
       await supabase
@@ -560,7 +800,7 @@ async function syncFamilyCalendar(
   if (nextSyncToken && channelRow?.id) {
     await supabase
       .from("google_calendar_channels")
-      .update({ sync_token: nextSyncToken })
+      .update({ sync_token: nextSyncToken, updated_at: new Date().toISOString() })
       .eq("id", channelRow.id);
   }
 
@@ -570,17 +810,20 @@ async function syncFamilyCalendar(
     holds_created: createdCount,
     holds_updated: updatedCount,
     holds_cleared_free_or_deleted: clearedCount,
+    skipped_free_or_transparent: skippedFreeCount,
+    ...(insertErrors.length > 0 ? { insert_errors: insertErrors } : {}),
   };
 }
 
-// ---------------------------------------------------------------------------
-// 6. Standard Direct Resource Calendar Sync (Nnamdi Media & Nfinity Direct Blocks)
-// ---------------------------------------------------------------------------
 async function syncDirectResourceCalendar(
   supabase: SupabaseClient,
   accessToken: string,
-  resource: { id: string; google_calendar_id: string },
+  resource: ResourceRow,
 ): Promise<Record<string, unknown>> {
+  if (!resource.google_calendar_id) {
+    return { resource_id: resource.id, skipped: true };
+  }
+
   const { data: channelRow } = await supabase
     .from("google_calendar_channels")
     .select("id, sync_token")
@@ -599,7 +842,7 @@ async function syncDirectResourceCalendar(
   for (const ev of events) {
     if (!ev.id) continue;
     const priv = ev.extendedProperties?.private || {};
-    if (priv.sovereign_booking_id || priv.sovereign_source === "family_hold_review") {
+    if (priv.sovereign_booking_id || priv.sovereign_source) {
       continue;
     }
 
@@ -654,7 +897,7 @@ async function syncDirectResourceCalendar(
   if (nextSyncToken && channelRow?.id) {
     await supabase
       .from("google_calendar_channels")
-      .update({ sync_token: nextSyncToken })
+      .update({ sync_token: nextSyncToken, updated_at: new Date().toISOString() })
       .eq("id", channelRow.id);
   }
 
@@ -665,9 +908,6 @@ async function syncDirectResourceCalendar(
   };
 }
 
-// ---------------------------------------------------------------------------
-// 7. HTTP Entrypoint
-// ---------------------------------------------------------------------------
 serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
@@ -682,10 +922,15 @@ serve(async (req: Request) => {
       });
     }
 
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = await req.json();
+    } catch {
+      payload = {};
+    }
+
     const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
     const accessToken = await getGoogleAccessToken();
-
-    const rsvpSummary = await syncReviewInviteResponses(supabase, accessToken);
 
     const { data: resources, error: resErr } = await supabase
       .from("resources")
@@ -693,27 +938,35 @@ serve(async (req: Request) => {
       .eq("is_active", true);
 
     if (resErr) throw resErr;
+    const allResources = (resources || []) as ResourceRow[];
+
+    if (payload.action === "register_watches") {
+      const watchSummary = await registerAllCalendarWatches(supabase, accessToken, allResources);
+      return new Response(JSON.stringify({ ok: true, action: "register_watches", ...watchSummary }), {
+        status: 200,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    const rsvpSummary = await syncReviewInviteResponses(supabase, accessToken, allResources);
 
     const familyResults: Record<string, unknown>[] = [];
     const directResults: Record<string, unknown>[] = [];
     const syncedFamilyIds = new Set<string>();
 
-    for (const res of resources || []) {
-      const familyCalendars: Array<FamilyCalendarConfig | string> = res.metadata?.family_calendars || [];
+    for (const res of allResources) {
+      const familyCalendars = Array.isArray(res.metadata?.family_calendars)
+        ? (res.metadata!.family_calendars as Array<{ calendar_id?: string } | string>)
+        : [];
       for (const entry of familyCalendars) {
         const fcId = typeof entry === "string" ? entry : entry?.calendar_id;
         if (!fcId || fcId === "HER_CALENDAR_ID@gmail.com" || syncedFamilyIds.has(fcId)) continue;
         syncedFamilyIds.add(fcId);
-        familyResults.push(await syncFamilyCalendar(supabase, accessToken, res.id, fcId));
+        familyResults.push(await syncFamilyCalendar(supabase, accessToken, fcId, allResources));
       }
 
       if (res.google_calendar_id && !syncedFamilyIds.has(res.google_calendar_id)) {
-        directResults.push(
-          await syncDirectResourceCalendar(supabase, accessToken, {
-            id: res.id,
-            google_calendar_id: res.google_calendar_id,
-          }),
-        );
+        directResults.push(await syncDirectResourceCalendar(supabase, accessToken, res));
       }
     }
 
