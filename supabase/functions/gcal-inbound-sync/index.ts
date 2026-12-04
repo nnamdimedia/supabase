@@ -55,6 +55,14 @@ function normalizeTimeZone(rawTz?: string): string {
   }
 }
 
+// Schedules a Google Calendar mobile popup reminder ~60 seconds from now (max API offset = 40,320 min / 28 days)
+function computeImmediatePopupMinutes(startsAtIso: string): { minutes: number; immediate: boolean } {
+  const diffMinutes = Math.floor((new Date(startsAtIso).getTime() - Date.now()) / 60_000);
+  if (diffMinutes <= 1) return { minutes: 0, immediate: true };
+  if (diffMinutes <= 40_320) return { minutes: diffMinutes - 1, immediate: true };
+  return { minutes: 1440, immediate: false };
+}
+
 async function googleCalendarFetch(
   accessToken: string,
   path: string,
@@ -106,6 +114,23 @@ function parseEventWindow(ev: GoogleEvent): { startsAt: string; endsAt: string; 
   }
 
   return null;
+}
+
+function parseTstzRange(
+  rangeStr: string,
+  tz = DEFAULT_TIMEZONE,
+): { startsAt: string; endsAt: string; timezone: string } | null {
+  const cleaned = rangeStr.replace(/^[\[\(]|[\]\)]$/g, "");
+  const parts = cleaned.split(",").map((s) => s.replace(/^"|"$/g, "").trim());
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  const start = new Date(parts[0]);
+  const end = new Date(parts[1]);
+  if (isNaN(start.getTime()) || isNaN(end.getTime())) return null;
+  return {
+    startsAt: start.toISOString(),
+    endsAt: end.toISOString(),
+    timezone: normalizeTimeZone(tz),
+  };
 }
 
 function formatReadableWindow(startsAtIso: string, endsAtIso: string, tz = DEFAULT_TIMEZONE): string {
@@ -305,27 +330,59 @@ async function deleteMirroredStudioEvents(
 }
 
 // ---------------------------------------------------------------------------
-// Idempotent Review Event on Charles's Primary Calendar
+// Idempotent Review Event on Charles's Primary Calendar (Mobile Push + RSVP)
 // ---------------------------------------------------------------------------
 async function ensureReviewEvent(
   accessToken: string,
-  ev: GoogleEvent,
+  externalEventId: string,
+  rawSummary: string,
   window: { startsAt: string; endsAt: string; timezone: string },
   holdExpiresAt: string | null,
-): Promise<{ eventId: string | null; duplicatesRemoved: number }> {
+  forceImmediatePush = false,
+): Promise<{ eventId: string | null; duplicatesRemoved: number; popupMinutes: number; immediatePush: boolean }> {
   const dedupe = await findAndDedupeCalendarEvents(
     accessToken,
     ADMIN_CALENDAR_EMAIL,
     "family_hold_review",
-    ev.id,
+    externalEventId,
   );
 
+  const safeTz = normalizeTimeZone(window.timezone);
+  const title = rawSummary.trim() || "Family Calendar Event";
+  const popup = computeImmediatePopupMinutes(window.startsAt);
+
   if (dedupe.canonicalEventId) {
-    return { eventId: dedupe.canonicalEventId, duplicatesRemoved: dedupe.duplicatesRemoved };
+    if (forceImmediatePush) {
+      await googleCalendarFetch(
+        accessToken,
+        `/calendars/${encodeURIComponent(ADMIN_CALENDAR_EMAIL)}/events/${encodeURIComponent(dedupe.canonicalEventId)}?sendUpdates=none`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            summary: `[REVIEW HOLD] ${title}`,
+            transparency: "opaque",
+            attendees: [
+              {
+                email: ADMIN_CALENDAR_EMAIL,
+                responseStatus: "needsAction",
+              },
+            ],
+            reminders: {
+              useDefault: false,
+              overrides: [{ method: "popup", minutes: popup.minutes }],
+            },
+          }),
+        },
+      ).catch(() => {});
+    }
+    return {
+      eventId: dedupe.canonicalEventId,
+      duplicatesRemoved: dedupe.duplicatesRemoved,
+      popupMinutes: popup.minutes,
+      immediatePush: popup.immediate,
+    };
   }
 
-  const safeTz = normalizeTimeZone(window.timezone);
-  const title = ev.summary?.trim() || "Family Calendar Event";
   const expiryLabel = holdExpiresAt
     ? new Intl.DateTimeFormat("en-US", {
         timeZone: safeTz,
@@ -343,8 +400,8 @@ async function ensureReviewEvent(
       `Window: ${formatReadableWindow(window.startsAt, window.endsAt, safeTz)}`,
       `Auto-releases to MAYBE at: ${expiryLabel} (paused automatically if you are on a confirmed shoot).`,
       ``,
-      `• Set Response to YES to lock both calendars permanently.`,
-      `• Set Response to MAYBE or NO to reopen availability now.`,
+      `• Set Going to YES to lock both calendars permanently.`,
+      `• Set Going to MAYBE or NO to reopen availability now.`,
     ].join("\n"),
     start: { dateTime: window.startsAt, timeZone: safeTz },
     end: { dateTime: window.endsAt, timeZone: safeTz },
@@ -357,12 +414,12 @@ async function ensureReviewEvent(
     ],
     reminders: {
       useDefault: false,
-      overrides: [{ method: "popup", minutes: 0 }],
+      overrides: [{ method: "popup", minutes: popup.minutes }],
     },
     extendedProperties: {
       private: {
         sovereign_source: "family_hold_review",
-        external_event_id: ev.id,
+        external_event_id: externalEventId,
         original_summary: title,
       },
     },
@@ -379,11 +436,21 @@ async function ensureReviewEvent(
 
   if (!res.ok) {
     console.error("Failed to create review event:", await res.text());
-    return { eventId: null, duplicatesRemoved: dedupe.duplicatesRemoved };
+    return {
+      eventId: null,
+      duplicatesRemoved: dedupe.duplicatesRemoved,
+      popupMinutes: popup.minutes,
+      immediatePush: popup.immediate,
+    };
   }
 
   const created = await res.json();
-  return { eventId: created.id || null, duplicatesRemoved: dedupe.duplicatesRemoved };
+  return {
+    eventId: created.id || null,
+    duplicatesRemoved: dedupe.duplicatesRemoved,
+    popupMinutes: popup.minutes,
+    immediatePush: popup.immediate,
+  };
 }
 
 async function patchReviewEventState(
@@ -459,6 +526,84 @@ async function deleteReviewEvent(
       { method: "DELETE" },
     ).catch(() => {});
   }
+}
+
+// ---------------------------------------------------------------------------
+// Fire Mobile Push Notifications Now for Pending [REVIEW HOLD] Events
+// ---------------------------------------------------------------------------
+async function triggerPendingHoldNotifications(
+  supabase: SupabaseClient,
+  accessToken: string,
+): Promise<Record<string, unknown>> {
+  const { data: rows, error } = await supabase
+    .from("resource_blocks")
+    .select("external_event_id, summary, blocked_range, timezone, hold_expires_at, review_status")
+    .eq("block_source", "family_calendar")
+    .eq("status", "active")
+    .in("review_status", ["pending_review", "auto_released_maybe"])
+    .order("blocked_range", { ascending: true });
+
+  if (error) throw error;
+
+  const seen = new Set<string>();
+  const notified: Array<Record<string, unknown>> = [];
+
+  for (const row of rows || []) {
+    if (!row.external_event_id || seen.has(row.external_event_id)) continue;
+    seen.add(row.external_event_id);
+
+    // Re-arm pending_review with a fresh 4-hour window if testing an auto-released hold
+    if (row.review_status === "auto_released_maybe") {
+      await supabase
+        .from("resource_blocks")
+        .update({
+          status: "active",
+          review_status: "pending_review",
+          hold_expires_at: new Date(Date.now() + 4 * 3600_000).toISOString(),
+          reason: null,
+        })
+        .eq("block_source", "family_calendar")
+        .eq("external_event_id", row.external_event_id);
+    }
+
+    const window = parseTstzRange(row.blocked_range, row.timezone || DEFAULT_TIMEZONE);
+    if (!window) continue;
+
+    const review = await ensureReviewEvent(
+      accessToken,
+      row.external_event_id,
+      row.summary || "Family Hold",
+      window,
+      row.hold_expires_at,
+      true,
+    );
+
+    if (review.eventId) {
+      await supabase
+        .from("resource_blocks")
+        .update({ review_calendar_event_id: review.eventId })
+        .eq("block_source", "family_calendar")
+        .eq("external_event_id", row.external_event_id);
+    }
+
+    notified.push({
+      external_event_id: row.external_event_id,
+      summary: row.summary || "Family Hold",
+      window_est: formatReadableWindow(window.startsAt, window.endsAt, window.timezone),
+      review_event_id: review.eventId,
+      popup_offset_minutes: review.popupMinutes,
+      push_delivery: review.immediatePush
+        ? "Scheduled (~60 seconds to dm@charlesnnamdi.com mobile app)"
+        : "Event is >28 days out (scheduled 24h before event start)",
+    });
+
+    await sleep(150);
+  }
+
+  return {
+    total_pending_holds_notified: notified.length,
+    events: notified,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -900,7 +1045,7 @@ async function syncFamilyCalendar(
       duplicatesPurged += mirrorResult.duplicatesRemoved;
       mirrorErrors.push(...mirrorResult.errors);
 
-      const reviewResult = await ensureReviewEvent(accessToken, ev, window, null);
+      const reviewResult = await ensureReviewEvent(accessToken, ev.id, summary, window, null, false);
       duplicatesPurged += reviewResult.duplicatesRemoved;
 
       if (reviewResult.eventId) {
@@ -967,7 +1112,7 @@ async function syncFamilyCalendar(
     }
 
     const holdExpiresAt = insertedRows?.[0]?.hold_expires_at || null;
-    const reviewResult = await ensureReviewEvent(accessToken, ev, window, holdExpiresAt);
+    const reviewResult = await ensureReviewEvent(accessToken, ev.id, summary, window, holdExpiresAt, false);
     duplicatesPurged += reviewResult.duplicatesRemoved;
 
     if (reviewResult.eventId) {
@@ -1146,6 +1291,14 @@ serve(async (req: Request) => {
     if (payload.action === "register_watches") {
       const watchSummary = await registerAllCalendarWatches(supabase, accessToken, allResources);
       return new Response(JSON.stringify({ ok: true, action: "register_watches", ...watchSummary }), {
+        status: 200,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    if (payload.action === "notify_pending_holds") {
+      const notifySummary = await triggerPendingHoldNotifications(supabase, accessToken);
+      return new Response(JSON.stringify({ ok: true, action: "notify_pending_holds", ...notifySummary }), {
         status: 200,
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
