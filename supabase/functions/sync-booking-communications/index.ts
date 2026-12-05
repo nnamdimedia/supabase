@@ -154,7 +154,7 @@ async function sendGmailHtml(
   htmlBody: string
 ) {
   const senderEmail = Deno.env.get("BOOKING_SENDER_EMAIL") || "booking@charlesnnamdi.com";
-  const senderName = Deno.env.get("GOOGLE_SENDER_NAME") ?? "Nnamdi Media Group";
+  const senderName = Deno.env.get("GOOGLE_SENDER_NAME") ?? "Nnamdi Media";
   const encodedSubject = `=?UTF-8?B?${btoa(unescape(encodeURIComponent(subject)))}?=`;
 
   const rawMime = [
