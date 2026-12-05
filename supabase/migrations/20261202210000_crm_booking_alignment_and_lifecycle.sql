@@ -342,7 +342,7 @@ BEGIN
         now(),
         100,
         (NEW.ends_at + interval '14 days')::date,
-        'Charles Nnamdi',
+        'Nnamdi Media',
         'Auto-created on booking ' || NEW.booking_number
       );
     ELSE

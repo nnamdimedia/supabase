@@ -254,7 +254,7 @@ async function resolveFamilyTargetResources(
 }
 
 // ---------------------------------------------------------------------------
-// Bulk Prefetch & Deduplicate Tagged Events on a Calendar (1 GET per calendar)
+// Single-Pass Bulk Prefetch & Deduplication Helper (1 GET per calendar)
 // ---------------------------------------------------------------------------
 async function prefetchTaggedEvents(
   accessToken: string,
@@ -311,7 +311,7 @@ async function prefetchTaggedEvents(
 }
 
 // ---------------------------------------------------------------------------
-// Direct Google Calendar Mirroring (Nfinity Studios) with No-Op Skip
+// Direct Google Calendar Mirroring (Nfinity Studios) with No-Op PATCH Skip
 // ---------------------------------------------------------------------------
 async function upsertMirroredStudioEvents(
   accessToken: string,
@@ -350,7 +350,6 @@ async function upsertMirroredStudioEvents(
       existingRefs.find((r) => r.google_calendar_id === res.google_calendar_id)?.event_id ||
       null;
 
-    // Skip PATCH if live event on Nfinity Studios already matches state, summary, and timestamps
     if (
       liveEvent &&
       liveEvent.summary === targetSummary &&
@@ -1496,7 +1495,7 @@ async function syncDirectResourceCalendar(
 }
 
 // ---------------------------------------------------------------------------
-// HTTP Entrypoint
+// HTTP Entrypoint (Channel-Scoped Webhook Routing to Eliminate Echo Loops)
 // ---------------------------------------------------------------------------
 serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
@@ -1519,6 +1518,7 @@ serve(async (req: Request) => {
       payload = {};
     }
 
+    const incomingChannelId = req.headers.get("x-goog-channel-id");
     const fullAudit = payload.action === "audit_and_reconcile";
     const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
     const accessToken = await getGoogleAccessToken();
@@ -1553,63 +1553,107 @@ serve(async (req: Request) => {
       });
     }
 
-    // Single-pass prefetch per calendar to stay well within Google's 600 QPM quota
-    let totalDuplicatesPurged = 0;
-    const reviewPrefetch = await prefetchTaggedEvents(accessToken, adminCalendarId, "family_hold_review");
-    totalDuplicatesPurged += reviewPrefetch.duplicatesRemoved;
-
-    const prefetchedMirrors = new Map<string, Map<string, GoogleEvent>>();
-    for (const res of allResources) {
-      if (!res.google_calendar_id || res.google_calendar_id.toLowerCase() === adminCalendarId.toLowerCase()) {
-        continue;
-      }
-      const mirrorPrefetch = await prefetchTaggedEvents(
-        accessToken,
-        res.google_calendar_id,
-        "family_calendar_mirror",
-      );
-      totalDuplicatesPurged += mirrorPrefetch.duplicatesRemoved;
-      prefetchedMirrors.set(res.google_calendar_id, mirrorPrefetch.byExternalId);
+    // Identify which specific calendar triggered a Google push webhook to prevent self-echo cascades
+    let webhookCalendarId: string | null = null;
+    if (incomingChannelId && !payload.action) {
+      const { data: chRow } = await supabase
+        .from("google_calendar_channels")
+        .select("google_calendar_id")
+        .eq("channel_id", incomingChannelId)
+        .maybeSingle();
+      webhookCalendarId = chRow?.google_calendar_id || null;
     }
 
-    const rsvpSummary = await syncReviewInviteResponses(
-      supabase,
-      accessToken,
-      adminCalendarId,
-      allResources,
-      reviewPrefetch.byExternalId,
-      prefetchedMirrors,
-    );
+    const familyCalendarIds = new Set<string>();
+    for (const res of allResources) {
+      const list = Array.isArray(res.metadata?.family_calendars)
+        ? (res.metadata!.family_calendars as Array<{ calendar_id?: string } | string>)
+        : [];
+      for (const entry of list) {
+        const fcId = typeof entry === "string" ? entry : entry?.calendar_id;
+        if (fcId) familyCalendarIds.add(fcId);
+      }
+    }
+
+    const isManualOrCron = !webhookCalendarId;
+    const isFamilyWebhook = webhookCalendarId !== null && familyCalendarIds.has(webhookCalendarId);
+    const isAdminWebhook =
+      webhookCalendarId !== null &&
+      webhookCalendarId.toLowerCase() === adminCalendarId.toLowerCase();
+
+    const shouldRunRsvp = isManualOrCron || isAdminWebhook;
+    const shouldRunFamily = isManualOrCron || isFamilyWebhook;
+
+    let totalDuplicatesPurged = 0;
+    let reviewPrefetchMap = new Map<string, GoogleEvent>();
+    const prefetchedMirrors = new Map<string, Map<string, GoogleEvent>>();
+
+    if (shouldRunRsvp || shouldRunFamily) {
+      const reviewPrefetch = await prefetchTaggedEvents(accessToken, adminCalendarId, "family_hold_review");
+      totalDuplicatesPurged += reviewPrefetch.duplicatesRemoved;
+      reviewPrefetchMap = reviewPrefetch.byExternalId;
+
+      for (const res of allResources) {
+        if (!res.google_calendar_id || res.google_calendar_id.toLowerCase() === adminCalendarId.toLowerCase()) {
+          continue;
+        }
+        const mirrorPrefetch = await prefetchTaggedEvents(
+          accessToken,
+          res.google_calendar_id,
+          "family_calendar_mirror",
+        );
+        totalDuplicatesPurged += mirrorPrefetch.duplicatesRemoved;
+        prefetchedMirrors.set(res.google_calendar_id, mirrorPrefetch.byExternalId);
+      }
+    }
+
+    const rsvpSummary = shouldRunRsvp
+      ? await syncReviewInviteResponses(
+          supabase,
+          accessToken,
+          adminCalendarId,
+          allResources,
+          reviewPrefetchMap,
+          prefetchedMirrors,
+        )
+      : { skipped_for_channel: webhookCalendarId };
 
     const familyResults: Record<string, unknown>[] = [];
     const directResults: Record<string, unknown>[] = [];
     const syncedFamilyIds = new Set<string>();
 
     for (const res of allResources) {
-      const familyCalendars = Array.isArray(res.metadata?.family_calendars)
-        ? (res.metadata!.family_calendars as Array<{ calendar_id?: string } | string>)
-        : [];
-      for (const entry of familyCalendars) {
-        const fcId = typeof entry === "string" ? entry : entry?.calendar_id;
-        if (!fcId || syncedFamilyIds.has(fcId)) continue;
-        syncedFamilyIds.add(fcId);
-        familyResults.push(
-          await syncFamilyCalendar(
-            supabase,
-            accessToken,
-            adminCalendarId,
-            res.id,
-            fcId,
-            allResources,
-            reviewPrefetch.byExternalId,
-            prefetchedMirrors,
-            totalDuplicatesPurged,
-            fullAudit,
-          ),
-        );
+      if (shouldRunFamily) {
+        const familyCalendars = Array.isArray(res.metadata?.family_calendars)
+          ? (res.metadata!.family_calendars as Array<{ calendar_id?: string } | string>)
+          : [];
+        for (const entry of familyCalendars) {
+          const fcId = typeof entry === "string" ? entry : entry?.calendar_id;
+          if (!fcId || syncedFamilyIds.has(fcId)) continue;
+          if (isFamilyWebhook && fcId !== webhookCalendarId) continue;
+          syncedFamilyIds.add(fcId);
+          familyResults.push(
+            await syncFamilyCalendar(
+              supabase,
+              accessToken,
+              adminCalendarId,
+              res.id,
+              fcId,
+              allResources,
+              reviewPrefetchMap,
+              prefetchedMirrors,
+              totalDuplicatesPurged,
+              fullAudit,
+            ),
+          );
+        }
       }
 
-      if (res.google_calendar_id && !syncedFamilyIds.has(res.google_calendar_id)) {
+      if (
+        res.google_calendar_id &&
+        !familyCalendarIds.has(res.google_calendar_id) &&
+        (isManualOrCron || res.google_calendar_id.toLowerCase() === webhookCalendarId?.toLowerCase())
+      ) {
         directResults.push(await syncDirectResourceCalendar(supabase, accessToken, res));
       }
     }
@@ -1617,7 +1661,11 @@ serve(async (req: Request) => {
     return new Response(
       JSON.stringify({
         ok: true,
-        mode: fullAudit ? "audit_and_reconcile_365d" : "incremental_sync",
+        mode: fullAudit
+          ? "audit_and_reconcile_365d"
+          : webhookCalendarId
+            ? `webhook:${webhookCalendarId}`
+            : "incremental_sync",
         admin_calendar_id: adminCalendarId,
         rsvp_reconciliation: rsvpSummary,
         family_calendars: familyResults,
