@@ -12,8 +12,8 @@ export type PaymentRail =
 
 export interface QuoteInput {
   service_id: string;
-  starts_at: string; // ISO 8601 timestamptz
-  ends_at: string;   // ISO 8601 timestamptz
+  starts_at: string;
+  ends_at: string;
   location_mode: "in_studio" | "on_location";
   location_address?: string;
   location_is_outdoor?: boolean;
@@ -83,6 +83,19 @@ function countBusinessDaysUntil(targetDate: Date): number {
   return businessDays;
 }
 
+function getEasternMinutesOfDay(date: Date): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    hour: "numeric",
+    minute: "numeric",
+    hour12: false,
+  }).formatToParts(date);
+
+  const hour = Number(parts.find((p) => p.type === "hour")?.value ?? 0) % 24;
+  const minute = Number(parts.find((p) => p.type === "minute")?.value ?? 0);
+  return hour * 60 + minute;
+}
+
 async function computeGoogleRoute(destination: string): Promise<{
   miles: number;
   minutes: number;
@@ -124,7 +137,6 @@ export async function calculateBookingQuote(
   supabase: SupabaseClient,
   input: QuoteInput
 ): Promise<CalculatedQuote> {
-  // 1. Fetch active service & primary resource
   const { data: service, error: svcErr } = await supabase
     .from("services")
     .select("*, resources(*)")
@@ -143,7 +155,7 @@ export async function calculateBookingQuote(
     throw new Error(`Minimum booking duration is ${service.min_duration_mins} minutes`);
   }
 
-  // 2. Resolve hourly tier (FD-style bulk discounts)
+  // 2. Resolve hourly tier
   const { data: tiers } = await supabase
     .from("pricing_tiers")
     .select("*")
@@ -210,7 +222,7 @@ export async function calculateBookingQuote(
       ? Math.round((baseSubtotalCents + addonsTotalCents) * 0.40)
       : 0;
 
-  // 5. 5-Zone Travel Logistics & Highway Buffer Expansion
+  // 5. Calibrated 5-Zone Travel Logistics & Buffer Expansion
   const baseBufBefore = service.resources?.default_buffer_before_mins ?? 0;
   const baseBufAfter = service.resources?.default_buffer_after_mins ?? 30;
 
@@ -234,74 +246,79 @@ export async function calculateBookingQuote(
     const extraRtMiles = Math.max(0, (miles - 25) * 2);
     const mileageCents = Math.round(extraRtMiles * IRS_MILEAGE_CENTS);
 
-    const localHour = Number(
-      new Intl.DateTimeFormat("en-US", {
-        timeZone: "America/New_York",
-        hour: "numeric",
-        hour12: false,
-      }).format(start)
-    );
-    const endLocalHour = Number(
-      new Intl.DateTimeFormat("en-US", {
-        timeZone: "America/New_York",
-        hour: "numeric",
-        hour12: false,
-      }).format(end)
-    );
-    const earlyOrLate = localHour < 7 || endLocalHour >= 21;
+    const startMinsOfDay = getEasternMinutesOfDay(start);
+    const endMinsOfDay = getEasternMinutesOfDay(end);
+    // Contractual Zone 2 hotel rule: call < 7:30 AM (450m) or wrap > 8:30 PM (1230m)
+    const earlyOrLate = startMinsOfDay < 450 || endMinsOfDay > 1230;
 
     if (miles <= 25) {
+      // Zone 0 (0-25 mi): 30m before / 30m after
       travel = {
         zone: 0,
         distance_miles: miles,
         duration_mins: minutes,
         fee_cents: 0,
-        buffer_before_mins: baseBufBefore + minutes + 15,
-        buffer_after_mins: baseBufAfter + minutes + 15,
+        buffer_before_mins: Math.max(baseBufBefore, 30),
+        buffer_after_mins: Math.max(baseBufAfter, 30),
         requires_overnight_hotel: false,
         requires_custom_approval: false,
       };
     } else if (miles <= 60) {
+      // Zone 1 (26-60 mi): 60m before / 60m after
       travel = {
         zone: 1,
         distance_miles: miles,
         duration_mins: minutes,
         fee_cents: 25000 + mileageCents,
-        buffer_before_mins: baseBufBefore + minutes + 30,
-        buffer_after_mins: baseBufAfter + minutes + 30,
+        buffer_before_mins: Math.max(baseBufBefore, 60),
+        buffer_after_mins: Math.max(baseBufAfter, 60),
         requires_overnight_hotel: false,
         requires_custom_approval: false,
       };
     } else if (miles <= 120) {
+      // Zone 2 (61-120 mi): 120m before / 120m after
       travel = {
         zone: 2,
         distance_miles: miles,
         duration_mins: minutes,
         fee_cents: 50000 + mileageCents,
-        buffer_before_mins: baseBufBefore + minutes + 30,
-        buffer_after_mins: baseBufAfter + minutes + 30,
+        buffer_before_mins: Math.max(baseBufBefore, 120),
+        buffer_after_mins: Math.max(baseBufAfter, 120),
         requires_overnight_hotel: earlyOrLate,
         requires_custom_approval: earlyOrLate,
       };
     } else if (miles <= 300) {
+      // Zone 3 (121-300 mi): 180m/180m (121-180 mi) or Full-Day + next-morning until 12:00 PM (181-300 mi)
+      const isDeepZone3 = miles > 180;
+      const beforeMins = isDeepZone3 ? Math.max(180, startMinsOfDay) : 180;
+      const afterMins = isDeepZone3
+        ? Math.max(180, (24 * 60 - endMinsOfDay) + 12 * 60)
+        : 180;
+
       travel = {
         zone: 3,
         distance_miles: miles,
         duration_mins: minutes,
         fee_cents: 75000 + mileageCents,
-        buffer_before_mins: baseBufBefore + minutes + 45,
-        buffer_after_mins: baseBufAfter + minutes + 45,
+        buffer_before_mins: beforeMins,
+        buffer_after_mins: afterMins,
         requires_overnight_hotel: true,
         requires_custom_approval: true,
       };
     } else {
+      // Zone 4 (300+ mi Air Travel): T-1 Inbound Day + Full Shoot Day + T+1 Outbound Day (if wrap > 2:00 PM / 840m)
+      const beforeMins = startMinsOfDay + 24 * 60;
+      const afterMins = endMinsOfDay > 840
+        ? (24 * 60 - endMinsOfDay) + 24 * 60
+        : (24 * 60 - endMinsOfDay) + 14 * 60;
+
       travel = {
         zone: 4,
         distance_miles: miles,
         duration_mins: minutes,
         fee_cents: 145000,
-        buffer_before_mins: baseBufBefore + 240,
-        buffer_after_mins: baseBufAfter + 240,
+        buffer_before_mins: beforeMins,
+        buffer_after_mins: afterMins,
         requires_overnight_hotel: true,
         requires_custom_approval: true,
       };
@@ -395,17 +412,14 @@ export async function calculateBookingQuote(
     allowedRails = [input.mode === "vip_hold" ? "vip_hold" : "prepaid_hours"];
     recommendedRail = allowedRails[0];
   } else if (preliminaryDepositCents < 100000) {
-    // Tier 1 (< $1,000 upfront): High-velocity cards/wallets; optional ACH if >= 7 business days
     tier = 1;
     allowedRails = achEligibleByLeadTime ? ["card", "us_bank_account"] : ["card"];
     recommendedRail = "card";
   } else if (preliminaryDepositCents < 500000) {
-    // Tier 2 ($1,000 - $4,999 upfront): High-Pass Crossover -> ACH Primary if >= 7 business days
     tier = 2;
     allowedRails = achEligibleByLeadTime ? ["us_bank_account", "card"] : ["card"];
     recommendedRail = achEligibleByLeadTime ? "us_bank_account" : "card";
   } else {
-    // Tier 3 ($5,000+ upfront): Enterprise / Bespoke Gate -> Cards disabled; ACH or Fedwire only
     tier = 3;
     allowedRails = achEligibleByLeadTime
       ? ["us_bank_account", "customer_balance"]
@@ -413,14 +427,19 @@ export async function calculateBookingQuote(
     recommendedRail = achEligibleByLeadTime ? "us_bank_account" : "customer_balance";
   }
 
-  // 9. Determine Eligible ACH Incentive (Zero-COGS Perk or Capped $150 Settlement Credit)
+  // 9. Calibrated ACH Settlement Credit ($100 at $5,000-$7,499; $150 at $7,500+)
   let achPerkLabel: string | null = null;
   let achSettlementCreditCents = 0;
 
-  if (preliminaryDepositCents >= 500000) {
+  if (preliminaryDepositCents >= 750000) {
     achPerkLabel = "Direct Bank Settlement Credit (-$150.00)";
     if (input.selected_rail === "us_bank_account") {
       achSettlementCreditCents = 15000;
+    }
+  } else if (preliminaryDepositCents >= 500000) {
+    achPerkLabel = "Direct Bank Settlement Credit (-$100.00)";
+    if (input.selected_rail === "us_bank_account") {
+      achSettlementCreditCents = 10000;
     }
   } else if (
     service.brand === "nmc" &&
@@ -434,7 +453,6 @@ export async function calculateBookingQuote(
     achPerkLabel = "Complimentary Studio Lighting Tier Upgrade ($120 Value)";
   }
 
-  // Append $0.00 comped perk line item when client selects ACH
   if (
     input.selected_rail === "us_bank_account" &&
     achPerkLabel &&

@@ -240,6 +240,78 @@ serve(async (req) => {
       return new Response(JSON.stringify({ ignored: true }), { status: 200 });
     }
 
+    // ========================================================================
+    // BRANCH C: T-12H STAND-DOWN UNPAID -> MUTATE GCAL TITLE TO RED-FLAG HOLD
+    // ========================================================================
+    if (
+      record.status === "stand_down_unpaid" &&
+      oldRecord?.status !== "stand_down_unpaid" &&
+      record.google_calendar_event_id
+    ) {
+      const { data: primaryRes } = await supabase
+        .from("resources")
+        .select("google_calendar_id")
+        .eq("id", record.primary_resource_id)
+        .maybeSingle();
+
+      const primaryCalRaw = primaryRes?.google_calendar_id || "primary";
+      const accessToken = await getGoogleAccessToken();
+
+      await fetch(
+        `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(primaryCalRaw)}/events/${encodeURIComponent(record.google_calendar_event_id)}?sendUpdates=none`,
+        {
+          method: "PATCH",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            summary: `[HOLD - UNPAID - DO NOT DISPATCH] ${record.booking_number}`,
+          }),
+        }
+      );
+
+      return new Response(JSON.stringify({ ok: true, stand_down_gcal_patched: record.booking_number }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    // Restore [CONFIRMED] GCal title if a stand_down_unpaid booking cures overnight
+    if (
+      record.status === "confirmed" &&
+      oldRecord?.status === "stand_down_unpaid" &&
+      record.google_calendar_event_id
+    ) {
+      const { data: primaryRes } = await supabase
+        .from("resources")
+        .select("google_calendar_id")
+        .eq("id", record.primary_resource_id)
+        .maybeSingle();
+
+      const primaryCalRaw = primaryRes?.google_calendar_id || "primary";
+      const accessToken = await getGoogleAccessToken();
+
+      await fetch(
+        `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(primaryCalRaw)}/events/${encodeURIComponent(record.google_calendar_event_id)}?sendUpdates=none`,
+        {
+          method: "PATCH",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            summary: `[CONFIRMED — CLEARED FOR DISPATCH] ${record.booking_number}`,
+          }),
+        }
+      );
+
+      return new Response(JSON.stringify({ ok: true, stand_down_gcal_restored: record.booking_number }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
     const isConfirmOrHold =
       (record.status === "confirmed" || record.status === "vip_hold") &&
       !record.confirmation_email_sent_at;

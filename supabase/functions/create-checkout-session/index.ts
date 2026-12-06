@@ -38,7 +38,6 @@ serve(async (req) => {
     const clientIp =
       req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "0.0.0.0";
 
-    // 1. Deterministic CRM Contact Upsert
     const { data: contactId, error: contactErr } = await supabase.rpc(
       "fn_upsert_booking_contact",
       {
@@ -49,7 +48,6 @@ serve(async (req) => {
     );
     if (contactErr) throw contactErr;
 
-    // 2. Recompute quote with selected rail (applies ACH perks/credits if selected)
     const quote = await calculateBookingQuote(supabase, {
       ...body,
       contact_id: contactId,
@@ -62,7 +60,6 @@ serve(async (req) => {
       );
     }
 
-    // 3. Enforce High-Pass Rail Cutoff & 7-Business-Day ACH Clearance Gate
     if (
       quote.deposit_due_cents > 0 &&
       !quote.payment_routing.allowed_rails.includes(body.payment_rail)
@@ -72,7 +69,6 @@ serve(async (req) => {
       );
     }
 
-    // 4. Verify travel-buffered availability & lock slot atomically
     const { data: slotFree } = await supabase.rpc("fn_check_slot_available", {
       p_resource_id: quote.service.primary_resource_id,
       p_starts_at: body.starts_at,
@@ -99,7 +95,6 @@ serve(async (req) => {
     );
     if (holdErr || !booking) throw holdErr ?? new Error("Failed to lock booking slot");
 
-    // 5. Persist paid add-ons & update booking ledger + travel buffers
     const paidAddons = quote.addons_breakdown.filter((a) => a.addon_id !== null);
     if (paidAddons.length > 0) {
       await supabase.from("booking_addons").insert(
@@ -151,7 +146,6 @@ serve(async (req) => {
 
     if (updErr) throw updErr;
 
-    // 6. $0 Upfront Path (24-Hr Corporate VIP Hold, 100% Prepaid Hours, or Net Terms)
     if (quote.deposit_due_cents === 0) {
       return new Response(
         JSON.stringify({
@@ -163,7 +157,6 @@ serve(async (req) => {
       );
     }
 
-    // 7. Create Stripe PaymentIntent Tailored to the Selected High-Pass Rail
     const stripe = new Stripe(Deno.env.get("STRIPE_SECRET_KEY")!, {
       apiVersion: "2024-06-20",
     });
@@ -173,6 +166,11 @@ serve(async (req) => {
       name: body.full_name,
       metadata: { contact_id: contactId },
     });
+
+    await supabase
+      .from("bookings")
+      .update({ stripe_customer_id: customer.id })
+      .eq("id", updatedBooking.id);
 
     const purpose =
       quote.service.deposit_rule === "two_hour_min"
@@ -196,7 +194,6 @@ serve(async (req) => {
     let paymentIntent: Stripe.PaymentIntent;
 
     if (body.payment_rail === "us_bank_account") {
-      // Stripe ACH Direct Debit ($5.00 cap) + Financial Connections + Off-Session Mandate
       paymentIntent = await stripe.paymentIntents.create({
         ...baseIntentParams,
         payment_method_types: ["us_bank_account"],
@@ -210,7 +207,6 @@ serve(async (req) => {
         },
       });
     } else if (body.payment_rail === "customer_balance") {
-      // Stripe Virtual Bank Account Fedwire / Bank Transfer ($8.00 flat) for $5,000+ Enterprise Tranches
       paymentIntent = await stripe.paymentIntents.create({
         ...baseIntentParams,
         payment_method_types: ["customer_balance"],
@@ -224,11 +220,19 @@ serve(async (req) => {
         },
       });
     } else {
-      // Cards + Google Pay + Apple Pay + Off-Session Vaulting for Day-1 Balance
+      // Enforce 3D Secure liability shift on card deposits >= $1,000.00 (100000 cents)
+      const require3ds = quote.deposit_due_cents >= 100000;
       paymentIntent = await stripe.paymentIntents.create({
         ...baseIntentParams,
         payment_method_types: ["card"],
         setup_future_usage: "off_session",
+        ...(require3ds
+          ? {
+              payment_method_options: {
+                card: { request_three_d_secure: "any" },
+              },
+            }
+          : {}),
       });
     }
 
@@ -261,4 +265,4 @@ serve(async (req) => {
       { status: 400, headers: { "Content-Type": "application/json" } }
     );
   }
-}); 
+});
