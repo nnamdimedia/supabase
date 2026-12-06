@@ -33,21 +33,23 @@ serve(async (req) => {
       const pi = event.data.object as Stripe.PaymentIntent;
       const bookingId = pi.metadata?.booking_id;
 
-      await supabase
+      const { error: txErr } = await supabase
         .from("payment_transactions")
         .update({
           status: "pending",
           raw_payload: pi as unknown as Record<string, unknown>,
         })
         .eq("external_payment_id", pi.id);
+      if (txErr) throw new Error(`payment_transactions update failed: ${txErr.message}`);
 
       if (bookingId) {
         const sixDaysFromNow = new Date(Date.now() + 6 * 24 * 3_600_000).toISOString();
-        await supabase
+        const { error: bkErr } = await supabase
           .from("bookings")
           .update({ hold_expires_at: sixDaysFromNow })
           .eq("id", bookingId)
           .eq("status", "checkout_hold");
+        if (bkErr) throw new Error(`bookings hold extension failed: ${bkErr.message}`);
       }
     }
 
@@ -56,7 +58,15 @@ serve(async (req) => {
       const pi = event.data.object as Stripe.PaymentIntent;
       const bookingId = pi.metadata?.booking_id;
 
-      await supabase
+      const { data: existingTx } = await supabase
+        .from("payment_transactions")
+        .select("status")
+        .eq("external_payment_id", pi.id)
+        .maybeSingle();
+
+      const alreadySucceeded = existingTx?.status === "succeeded";
+
+      const { error: txErr } = await supabase
         .from("payment_transactions")
         .update({
           status: "succeeded",
@@ -65,22 +75,48 @@ serve(async (req) => {
           raw_payload: pi as unknown as Record<string, unknown>,
         })
         .eq("external_payment_id", pi.id);
+      if (txErr) throw new Error(`payment_transactions update failed: ${txErr.message}`);
 
       if (bookingId) {
-        const { data: bk } = await supabase
+        const { data: bk, error: fetchErr } = await supabase
           .from("bookings")
-          .select("amount_paid_cents")
+          .select("status, amount_paid_cents, primary_resource_id, starts_at, ends_at, buffer_before_mins, buffer_after_mins, client_notes")
           .eq("id", bookingId)
           .single();
+        if (fetchErr || !bk) throw new Error(`bookings fetch failed: ${fetchErr?.message ?? "not found"}`);
 
-        await supabase
+        const nextAmountPaid = alreadySucceeded
+          ? (bk.amount_paid_cents ?? 0)
+          : (bk.amount_paid_cents ?? 0) + pi.amount_received;
+
+        let nextStatus = "confirmed";
+        let nextNotes = bk.client_notes;
+
+        if (bk.status === "expired") {
+          const { data: slotStillFree } = await supabase.rpc("fn_check_slot_available", {
+            p_resource_id: bk.primary_resource_id,
+            p_starts_at: bk.starts_at,
+            p_ends_at: bk.ends_at,
+            p_custom_buffer_before: bk.buffer_before_mins ?? 0,
+            p_custom_buffer_after: bk.buffer_after_mins ?? 30,
+          });
+          if (!slotStillFree) {
+            nextStatus = "expired";
+            const alertNote = `[ALERT: Late payment (${pi.id}) settled after hold expiry — slot no longer available; review for refund or reschedule]`;
+            nextNotes = [bk.client_notes, alertNote].filter(Boolean).join("\n");
+          }
+        }
+
+        const { error: updErr } = await supabase
           .from("bookings")
           .update({
-            status: "confirmed",
+            status: nextStatus,
             hold_expires_at: null,
-            amount_paid_cents: (bk?.amount_paid_cents ?? 0) + pi.amount_received,
+            amount_paid_cents: nextAmountPaid,
+            client_notes: nextNotes,
           })
           .eq("id", bookingId);
+        if (updErr) throw new Error(`bookings confirmation update failed: ${updErr.message}`);
       }
     }
 
@@ -88,13 +124,14 @@ serve(async (req) => {
     if (event.type === "payment_intent.payment_failed") {
       const pi = event.data.object as Stripe.PaymentIntent;
 
-      await supabase
+      const { error: failErr } = await supabase
         .from("payment_transactions")
         .update({
           status: "failed",
           raw_payload: pi as unknown as Record<string, unknown>,
         })
         .eq("external_payment_id", pi.id);
+      if (failErr) throw new Error(`payment_transactions failure update failed: ${failErr.message}`);
     }
 
     return new Response(JSON.stringify({ received: true }), {
@@ -102,8 +139,12 @@ serve(async (req) => {
       headers: { "Content-Type": "application/json" },
     });
   } catch (err) {
-    return new Response(JSON.stringify({ error: (err as Error).message }), {
-      status: 400,
+    const message = (err as Error).message;
+    const isSignatureError =
+      message.includes("Missing stripe-signature") ||
+      message.toLowerCase().includes("signature");
+    return new Response(JSON.stringify({ error: message }), {
+      status: isSignatureError ? 400 : 500,
       headers: { "Content-Type": "application/json" },
     });
   }
