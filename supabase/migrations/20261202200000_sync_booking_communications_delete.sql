@@ -1,4 +1,4 @@
-﻿-- Trigger active in production; auth header omitted from version control
+-- Trigger active in production; auth header omitted from version control
 DROP TRIGGER IF EXISTS sync_booking_communications_delete ON public.bookings;
 CREATE TRIGGER sync_booking_communications_delete
   AFTER DELETE ON public.bookings
