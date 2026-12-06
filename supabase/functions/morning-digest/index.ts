@@ -24,7 +24,7 @@ function formatCincyDateTime(iso: string): string {
 serve(async (req) => {
   const cronSecret = Deno.env.get("CRON_SECRET");
   const headerSecret = req.headers.get("x-cron-secret");
-  if (cronSecret && headerSecret && headerSecret !== cronSecret) {
+  if (!cronSecret || headerSecret !== cronSecret) {
     return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
   }
 
@@ -166,7 +166,7 @@ serve(async (req) => {
   <div style="max-width:680px;margin:0 auto;padding:32px 24px;">
     <div style="border-bottom:1px solid #262626;padding-bottom:16px;margin-bottom:24px;">
       <div style="font-size:11px;letter-spacing:2.5px;color:#a3a3a3;">NNAMDI MEDIA GROUP // MORNING BRIEF</div>
-      <h1 style="margin:8px 0 0;font-size:22px;font-weight:500;color:#ffffff;">05:30 AM Pre-Departure &amp; Operations Digest</h1>
+      <h1 style="margin:8px 0 0;font-size:22px;font-weight:500;color:#ffffff;">03:00 AM EST Pre-Departure &amp; Operations Digest</h1>
     </div>
 
     ${bannerHtml}
@@ -200,8 +200,8 @@ serve(async (req) => {
     const senderEmail = Deno.env.get("BOOKING_SENDER_EMAIL") || "booking@charlesnnamdi.com";
     const founderEmail = Deno.env.get("FOUNDER_ALERT_EMAIL") || "dm@charlesnnamdi.com";
     const subject = isRedLight
-      ? `[RED LIGHT — DO NOT DISPATCH] 05:30 AM Morning Digest (${redLightBookings.length} Unsettled)`
-      : `[GREEN LIGHT] 05:30 AM Morning Digest & [?] Hold Queue (${(familyQueue ?? []).length} Pending)`;
+      ? `[RED LIGHT — DO NOT DISPATCH] 03:00 AM EST Morning Digest (${redLightBookings.length} Unsettled)`
+      : `[GREEN LIGHT] 03:00 AM EST Morning Digest & [?] Hold Queue (${(familyQueue ?? []).length} Pending)`;
     const encodedSubject = `=?UTF-8?B?${btoa(unescape(encodeURIComponent(subject)))}?=`;
 
     const rawMime = [

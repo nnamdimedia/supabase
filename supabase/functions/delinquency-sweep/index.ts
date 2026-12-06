@@ -43,7 +43,7 @@ async function sendEmail(to: string, subject: string, htmlBody: string) {
 serve(async (req) => {
   const cronSecret = Deno.env.get("CRON_SECRET");
   const headerSecret = req.headers.get("x-cron-secret");
-  if (cronSecret && headerSecret && headerSecret !== cronSecret) {
+  if (!cronSecret || headerSecret !== cronSecret) {
     return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
   }
 
