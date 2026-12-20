@@ -1,3 +1,8 @@
+/**
+ * @purpose Bidirectional Google Calendar sync reconciling Family Calendar holds, direct resource blocks, and mobile RSVP states across NMC and Nfinity Studios.
+ * @invariants Persists delta syncTokens on every scan; purges orphaned NMC/Nfinity mirror events on full/reset scans whenever a Family event is deleted.
+ * @touches resources, resource_blocks, resource_dependencies, google_calendar_channels, Google Calendar v3 API
+ */
 import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
 import { createClient, SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { getGoogleAccessToken } from "../_shared/google-auth.ts";
@@ -251,6 +256,51 @@ async function resolveFamilyTargetResources(
 
   const scoped = allResources.filter((r) => linkedIds.has(r.id));
   return scoped.length > 0 ? scoped : allResources;
+}
+
+// ---------------------------------------------------------------------------
+// Persist syncToken reliably even before push watch registration exists
+// ---------------------------------------------------------------------------
+async function persistCalendarSyncToken(
+  supabase: SupabaseClient,
+  resourceId: string,
+  calendarId: string,
+  existingChannelRowId: string | null | undefined,
+  nextSyncToken: string | null,
+): Promise<void> {
+  if (!nextSyncToken) return;
+  const nowIso = new Date().toISOString();
+
+  if (existingChannelRowId) {
+    await supabase
+      .from("google_calendar_channels")
+      .update({ sync_token: nextSyncToken, updated_at: nowIso })
+      .eq("id", existingChannelRowId);
+    return;
+  }
+
+  const { data: current } = await supabase
+    .from("google_calendar_channels")
+    .select("id")
+    .eq("google_calendar_id", calendarId)
+    .maybeSingle();
+
+  if (current?.id) {
+    await supabase
+      .from("google_calendar_channels")
+      .update({ sync_token: nextSyncToken, updated_at: nowIso })
+      .eq("id", current.id);
+  } else {
+    // Seed channel row with expired watch timestamp so register_watches still registers a live webhook
+    await supabase.from("google_calendar_channels").insert({
+      resource_id: resourceId,
+      google_calendar_id: calendarId,
+      channel_id: crypto.randomUUID(),
+      expires_at: new Date(0).toISOString(),
+      sync_token: nextSyncToken,
+      updated_at: nowIso,
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1089,18 +1139,26 @@ async function registerAllCalendarWatches(
 }
 
 // ---------------------------------------------------------------------------
-// Fetch Events (365-day horizon when fullAudit = true or no syncToken)
+// Fetch Events (returns wasFullScan = true whenever syncToken was absent/reset)
 // ---------------------------------------------------------------------------
 async function fetchCalendarEvents(
   accessToken: string,
   calendarId: string,
   syncToken: string | null,
   fullAudit = false,
-): Promise<{ events: GoogleEvent[]; nextSyncToken: string | null }> {
+): Promise<{
+  events: GoogleEvent[];
+  nextSyncToken: string | null;
+  wasFullScan: boolean;
+  windowStartIso: string;
+  windowEndIso: string;
+}> {
   const events: GoogleEvent[] = [];
   let pageToken: string | undefined = undefined;
   let nextSyncToken: string | null = null;
   let activeSyncToken = fullAudit ? null : syncToken;
+  const windowStartIso = new Date(Date.now() - 24 * 3600_000).toISOString();
+  const windowEndIso = new Date(Date.now() + 365 * 24 * 3600_000).toISOString();
 
   while (true) {
     const params = new URLSearchParams({
@@ -1111,8 +1169,8 @@ async function fetchCalendarEvents(
     if (activeSyncToken) {
       params.set("syncToken", activeSyncToken);
     } else {
-      params.set("timeMin", new Date(Date.now() - 24 * 3600_000).toISOString());
-      params.set("timeMax", new Date(Date.now() + 365 * 24 * 3600_000).toISOString());
+      params.set("timeMin", windowStartIso);
+      params.set("timeMax", windowEndIso);
     }
     if (pageToken) {
       params.set("pageToken", pageToken);
@@ -1150,11 +1208,17 @@ async function fetchCalendarEvents(
     }
   }
 
-  return { events, nextSyncToken };
+  return {
+    events,
+    nextSyncToken,
+    wasFullScan: activeSyncToken === null,
+    windowStartIso,
+    windowEndIso,
+  };
 }
 
 // ---------------------------------------------------------------------------
-// Sync & Deduplicate Shared Family Calendar -> Nnamdi Media & Nfinity Studios
+// Sync, Deduplicate & Purge Orphans from Shared Family Calendar -> NMC & Nfinity
 // ---------------------------------------------------------------------------
 async function syncFamilyCalendar(
   supabase: SupabaseClient,
@@ -1174,12 +1238,13 @@ async function syncFamilyCalendar(
     .eq("google_calendar_id", familyCalendarId)
     .maybeSingle();
 
-  const { events, nextSyncToken } = await fetchCalendarEvents(
-    accessToken,
-    familyCalendarId,
-    channelRow?.sync_token || null,
-    fullAudit,
-  );
+  const { events, nextSyncToken, wasFullScan, windowStartIso, windowEndIso } =
+    await fetchCalendarEvents(
+      accessToken,
+      familyCalendarId,
+      channelRow?.sync_token || null,
+      fullAudit,
+    );
 
   const targetResources = await resolveFamilyTargetResources(supabase, ownerResourceId, allResources);
   const targetResourceIds = targetResources.map((r) => r.id);
@@ -1188,9 +1253,11 @@ async function syncFamilyCalendar(
   let createdCount = 0;
   let updatedCount = 0;
   let clearedCount = 0;
+  let orphansPurgedCount = 0;
   const mirrorErrors: string[] = [];
   const skippedFreeManifest: Array<Record<string, unknown>> = [];
   const activeManifest: Array<Record<string, unknown>> = [];
+  const liveBusyEventIds = new Set<string>();
 
   for (const ev of events) {
     if (!ev.id) continue;
@@ -1235,20 +1302,37 @@ async function syncFamilyCalendar(
           prefetchedMirrors,
         );
         clearedCount++;
-      } else if (ev.status !== "cancelled") {
-        skippedFreeManifest.push({
-          external_event_id: ev.id,
-          summary: ev.summary || "(Untitled)",
-          start: ev.start?.dateTime || ev.start?.date || null,
-          end: ev.end?.dateTime || ev.end?.date || null,
-          reason: "Marked Free (transparent) in Google Calendar",
-        });
+      } else {
+        // Also purge any stray tagged mirror events even if DB block was already cleared
+        if (prefetchedReviews.has(ev.id)) {
+          await deleteReviewEvent(accessToken, adminCalendarId, null, prefetchedReviews.get(ev.id));
+          clearedCount++;
+        }
+        await deleteMirroredStudioEvents(
+          accessToken,
+          adminCalendarId,
+          [],
+          targetResources,
+          ev.id,
+          prefetchedMirrors,
+        );
+        if (ev.status !== "cancelled") {
+          skippedFreeManifest.push({
+            external_event_id: ev.id,
+            summary: ev.summary || "(Untitled)",
+            start: ev.start?.dateTime || ev.start?.date || null,
+            end: ev.end?.dateTime || ev.end?.date || null,
+            reason: "Marked Free (transparent) in Google Calendar",
+          });
+        }
       }
       continue;
     }
 
     const window = parseEventWindow(ev);
     if (!window) continue;
+    liveBusyEventIds.add(ev.id);
+
     const blockedRange = `[${window.startsAt},${window.endsAt})`;
     const cleanTitle = stripWorkflowPrefix(ev.summary);
 
@@ -1285,6 +1369,7 @@ async function syncFamilyCalendar(
       await supabase
         .from("resource_blocks")
         .update({
+          status: "active",
           blocked_range: blockedRange,
           summary: cleanTitle,
           timezone: window.timezone,
@@ -1374,22 +1459,105 @@ async function syncFamilyCalendar(
     });
   }
 
-  if (nextSyncToken && channelRow?.id) {
-    await supabase
-      .from("google_calendar_channels")
-      .update({ sync_token: nextSyncToken, updated_at: new Date().toISOString() })
-      .eq("id", channelRow.id);
+  // -------------------------------------------------------------------------
+  // Full-Scan Orphan Reconciliation Sweep:
+  // Any active family_calendar block or NMC/Nfinity mirror event whose source
+  // event vanished from Family Calendar is immediately cancelled and deleted.
+  // -------------------------------------------------------------------------
+  if (wasFullScan) {
+    const { data: activeBlocks } = await supabase
+      .from("resource_blocks")
+      .select("external_event_id, review_calendar_event_id, mirrored_calendar_events")
+      .eq("block_source", "family_calendar")
+      .eq("status", "active")
+      .in("resource_id", targetResourceIds)
+      .overlaps("blocked_range", `[${windowStartIso},${windowEndIso})`);
+
+    const orphanedExternalIds = new Map<
+      string,
+      { reviewEventId?: string | null; mirroredRefs: MirroredCalendarRef[] }
+    >();
+
+    for (const blk of activeBlocks || []) {
+      if (!blk.external_event_id || liveBusyEventIds.has(blk.external_event_id)) continue;
+      const existing = orphanedExternalIds.get(blk.external_event_id);
+      orphanedExternalIds.set(blk.external_event_id, {
+        reviewEventId: existing?.reviewEventId || blk.review_calendar_event_id,
+        mirroredRefs:
+          (existing?.mirroredRefs?.length
+            ? existing.mirroredRefs
+            : (blk.mirrored_calendar_events as MirroredCalendarRef[])) || [],
+      });
+    }
+
+    // Also inspect prefetched NMC & Nfinity calendar events in case DB block was already gone
+    for (const [extId, revEv] of prefetchedReviews.entries()) {
+      if (liveBusyEventIds.has(extId) || orphanedExternalIds.has(extId)) continue;
+      const evWin = parseEventWindow(revEv);
+      if (evWin && evWin.endsAt >= windowStartIso && evWin.startsAt <= windowEndIso) {
+        orphanedExternalIds.set(extId, { reviewEventId: revEv.id, mirroredRefs: [] });
+      }
+    }
+
+    for (const mirrorMap of prefetchedMirrors.values()) {
+      for (const [extId, mirEv] of mirrorMap.entries()) {
+        if (liveBusyEventIds.has(extId) || orphanedExternalIds.has(extId)) continue;
+        const evWin = parseEventWindow(mirEv);
+        if (evWin && evWin.endsAt >= windowStartIso && evWin.startsAt <= windowEndIso) {
+          orphanedExternalIds.set(extId, { reviewEventId: null, mirroredRefs: [] });
+        }
+      }
+    }
+
+    for (const [orphanExtId, meta] of orphanedExternalIds.entries()) {
+      await supabase
+        .from("resource_blocks")
+        .update({
+          status: "cancelled",
+          hold_expires_at: null,
+          reviewed_at: new Date().toISOString(),
+          reason: "purged_deleted_from_family_calendar",
+        })
+        .eq("block_source", "family_calendar")
+        .eq("external_event_id", orphanExtId);
+
+      await deleteReviewEvent(
+        accessToken,
+        adminCalendarId,
+        meta.reviewEventId,
+        prefetchedReviews.get(orphanExtId) || null,
+      );
+      await deleteMirroredStudioEvents(
+        accessToken,
+        adminCalendarId,
+        meta.mirroredRefs,
+        targetResources,
+        orphanExtId,
+        prefetchedMirrors,
+      );
+      orphansPurgedCount++;
+      await sleep(100);
+    }
   }
+
+  await persistCalendarSyncToken(
+    supabase,
+    ownerResourceId,
+    familyCalendarId,
+    channelRow?.id,
+    nextSyncToken,
+  );
 
   return {
     calendar_id: familyCalendarId,
     admin_calendar_id: adminCalendarId,
     scoped_resources: targetResources.map((r) => r.name),
-    scan_horizon_days: 365,
+    scan_mode: wasFullScan ? "full_365d_with_orphan_sweep" : "incremental_delta",
     events_scanned: events.length,
     holds_created: createdCount,
     holds_reconciled: updatedCount,
     holds_cleared_free_or_deleted: clearedCount,
+    orphaned_events_purged: orphansPurgedCount,
     duplicate_calendar_events_purged: initialDuplicatesPurged,
     skipped_free_events: skippedFreeManifest,
     ...(mirrorErrors.length > 0 ? { mirror_errors: mirrorErrors } : {}),
@@ -1404,6 +1572,7 @@ async function syncDirectResourceCalendar(
   supabase: SupabaseClient,
   accessToken: string,
   resource: ResourceRow,
+  fullAudit = false,
 ): Promise<Record<string, unknown>> {
   if (!resource.google_calendar_id) {
     return { resource_id: resource.id, skipped: true };
@@ -1415,15 +1584,17 @@ async function syncDirectResourceCalendar(
     .eq("google_calendar_id", resource.google_calendar_id)
     .maybeSingle();
 
-  const { events, nextSyncToken } = await fetchCalendarEvents(
-    accessToken,
-    resource.google_calendar_id,
-    channelRow?.sync_token || null,
-    false,
-  );
+  const { events, nextSyncToken, wasFullScan, windowStartIso, windowEndIso } =
+    await fetchCalendarEvents(
+      accessToken,
+      resource.google_calendar_id,
+      channelRow?.sync_token || null,
+      fullAudit,
+    );
 
   let upserted = 0;
   let cancelled = 0;
+  const liveDirectEventIds = new Set<string>();
 
   for (const ev of events) {
     if (!ev.id) continue;
@@ -1447,6 +1618,7 @@ async function syncDirectResourceCalendar(
 
     const window = parseEventWindow(ev);
     if (!window) continue;
+    liveDirectEventIds.add(ev.id);
     const blockedRange = `[${window.startsAt},${window.endsAt})`;
 
     const { data: existing } = await supabase
@@ -1480,12 +1652,33 @@ async function syncDirectResourceCalendar(
     upserted++;
   }
 
-  if (nextSyncToken && channelRow?.id) {
-    await supabase
-      .from("google_calendar_channels")
-      .update({ sync_token: nextSyncToken, updated_at: new Date().toISOString() })
-      .eq("id", channelRow.id);
+  if (wasFullScan) {
+    const { data: activeDirect } = await supabase
+      .from("resource_blocks")
+      .select("id, google_event_id")
+      .eq("resource_id", resource.id)
+      .eq("block_source", "google_calendar")
+      .eq("status", "active")
+      .overlaps("blocked_range", `[${windowStartIso},${windowEndIso})`);
+
+    for (const blk of activeDirect || []) {
+      if (blk.google_event_id && !liveDirectEventIds.has(blk.google_event_id)) {
+        await supabase
+          .from("resource_blocks")
+          .update({ status: "cancelled" })
+          .eq("id", blk.id);
+        cancelled++;
+      }
+    }
   }
+
+  await persistCalendarSyncToken(
+    supabase,
+    resource.id,
+    resource.google_calendar_id,
+    channelRow?.id,
+    nextSyncToken,
+  );
 
   return {
     resource_id: resource.id,
@@ -1553,7 +1746,6 @@ serve(async (req: Request) => {
       });
     }
 
-    // Identify which specific calendar triggered a Google push webhook to prevent self-echo cascades
     let webhookCalendarId: string | null = null;
     if (incomingChannelId && !payload.action) {
       const { data: chRow } = await supabase
@@ -1654,7 +1846,7 @@ serve(async (req: Request) => {
         !familyCalendarIds.has(res.google_calendar_id) &&
         (isManualOrCron || res.google_calendar_id.toLowerCase() === webhookCalendarId?.toLowerCase())
       ) {
-        directResults.push(await syncDirectResourceCalendar(supabase, accessToken, res));
+        directResults.push(await syncDirectResourceCalendar(supabase, accessToken, res, fullAudit));
       }
     }
 

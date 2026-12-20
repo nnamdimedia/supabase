@@ -35,7 +35,6 @@ serve(async (req) => {
 
   try {
     const now = Date.now();
-    const next24hIso = new Date(now + 24 * 3_600_000).toISOString();
     const next48hIso = new Date(now + 48 * 3_600_000).toISOString();
 
     // 1. Upcoming Bookings in Next 48 Hours (for Pre-Departure Clearance Gate)
@@ -88,6 +87,24 @@ serve(async (req) => {
       .lte("due_date", todayDate)
       .order("due_date", { ascending: true })
       .limit(10);
+
+    // Silent-When-Empty Gate: do not email if there is nothing actionable to consider
+    const hasPendingItems =
+      redLightBookings.length > 0 ||
+      (familyQueue ?? []).length > 0 ||
+      (riskBookings ?? []).length > 0 ||
+      (openCommitments ?? []).length > 0;
+
+    if (!hasPendingItems) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          skipped: "no_pending_items",
+          upcoming_48h_count: (upcomingBookings ?? []).length,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
 
     // Build Pre-Departure Clearance Banner
     const isRedLight = redLightBookings.length > 0;
@@ -150,14 +167,14 @@ serve(async (req) => {
       : `<ul style="font-size:13px;color:#fca5a5;">
           ${(riskBookings ?? []).map((rb) => {
             const bal = Math.max(0, (rb.total_due_cents ?? 0) - (rb.amount_paid_cents ?? 0));
-            return `<li><strong>${rb.booking_number}</strong> (${rb.platform_contacts?.full_name}) — Status: <code>${rb.status}</code> | Unpaid: ${formatUsd(bal)} | Late Fees: ${formatUsd(rb.late_fees_cents ?? 0)} | Disputed: ${formatUsd(rb.amount_disputed_cents ?? 0)}</li>`;
+            return `<li><strong>${rb.booking_number}</strong> (${rb.platform_contacts?.full_name}) — Status: <code>${rb.status}</code> \vert{} Unpaid:${formatUsd(bal)} | Late Fees: ${formatUsd(rb.late_fees_cents ?? 0)} \vert{} Disputed: ${formatUsd(rb.amount_disputed_cents ?? 0)}</li>`;
           }).join("")}
         </ul>`;
 
     const commitmentRows = (openCommitments ?? []).length === 0
       ? `<p style="color:#a3a3a3;font-size:13px;">No open T-24h readiness commitments due today.</p>`
       : `<ul style="font-size:13px;color:#d4d4d4;">
-          ${(openCommitments ?? []).map((c) => `<li><strong>${c.title}</strong> (Due: ${c.due_date}) — ${c.notes ?? ""}</li>`).join("")}
+          ${(openCommitments ?? []).map((c) => `<li><strong>${c.title}</strong> (Due: ${c.due_date}) —${c.notes ?? ""}</li>`).join("")}
         </ul>`;
 
     const html = `<!DOCTYPE html>

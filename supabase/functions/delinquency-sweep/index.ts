@@ -77,10 +77,19 @@ serve(async (req) => {
       const balanceDueCents = Math.max(0, (bk.total_due_cents ?? 0) - (bk.amount_paid_cents ?? 0));
       if (balanceDueCents <= 0) continue;
 
+      const clientEmail = bk.platform_contacts?.email;
+      const clientName = bk.platform_contacts?.full_name ?? "Client";
+      if (!clientEmail) continue;
+
       const netTermsDays = Number(bk.corporate_accounts?.net_terms_days ?? 0);
       const dueOriginMs = new Date(bk.starts_at).getTime() + netTermsDays * 86_400_000;
       const daysPastDue = Math.floor((now - dueOriginMs) / 86_400_000);
       if (daysPastDue < 1) continue;
+
+      const portalUrl =
+        bk.brand === "nfinity"
+          ? "https://book.nfinitystudios.com/portal"
+          : "https://portal.charlesnnamdi.com/portal";
 
       try {
         // 1. Day +8+: Assess 10% Late Fee (once) + 1.5% Monthly Finance Charge (every 30 days)
@@ -117,9 +126,9 @@ serve(async (req) => {
               .eq("id", bk.id);
 
             await sendEmail(
-              bk.platform_contacts.email,
+              clientEmail,
               `[DELINQUENCY & LATE FEE NOTICE] ${bk.booking_number} — Balance Past Due (Day +${daysPastDue})`,
-              `<p>${bk.platform_contacts.full_name},</p>
+              `<p>${clientName},</p>
                <p>Your production balance for <strong>${bk.services?.name}</strong> (${bk.booking_number}) is now <strong>${daysPastDue} days past due</strong>.</p>
                <p>Per our Production Agreement, balances unpaid beyond 7 days incur a <strong>10% late fee</strong> and accrue a <strong>1.5% monthly finance charge</strong>, and no license for use or delivery of Work is granted until payment in full is received:</p>
                <ul>
@@ -127,13 +136,13 @@ serve(async (req) => {
                  ${addedFinanceCents > 0 ? `<li><strong>1.5% Monthly Finance Charge Assessed:</strong> ${formatUsd(addedFinanceCents)}</li>` : ""}
                  <li><strong>Updated Total Balance Due:</strong> <strong>${formatUsd(nextBalanceDue)}</strong></li>
                </ul>
-               <p>Reply directly to this email or settle via your portal invoice immediately to unlock deliverables and usage licensing.</p>`
+               <p><a href="${portalUrl}" style="display:inline-block;background:#0B0B0D;color:#F6F5F0;padding:10px 18px;text-decoration:none;font-weight:600;">Settle Balance in Client Portal →</a></p>`
             );
 
             await sendEmail(
               founderEmail,
               `[LATE FEE ASSESSED] ${bk.booking_number} (Day +${daysPastDue}) — New Balance ${formatUsd(nextBalanceDue)}`,
-              `<p>Assessed ${addedFeeCents > 0 ? `10% late fee (${formatUsd(addedFeeCents)})` : `1.5% monthly finance charge (${formatUsd(addedFinanceCents)})`} on <strong>${bk.booking_number}</strong> (${bk.platform_contacts.full_name}). Deliverables remain locked.</p>`
+              `<p>Assessed ${addedFeeCents > 0 ? `10% late fee (${formatUsd(addedFeeCents)})` : `1.5% monthly finance charge (${formatUsd(addedFinanceCents)})`} on <strong>${bk.booking_number}</strong> (${clientName}). Deliverables remain locked.</p>`
             );
 
             if (addedFeeCents > 0) summary.day8_late_fees_assessed++;
@@ -159,11 +168,12 @@ serve(async (req) => {
               .eq("id", bk.id);
 
             await sendEmail(
-              bk.platform_contacts.email,
+              clientEmail,
               `[ACTION REQUIRED — DAY +${daysPastDue}] Remaining Balance Due (${bk.booking_number})`,
-              `<p>${bk.platform_contacts.full_name},</p>
+              `<p>${clientName},</p>
                <p>Your remaining balance of <strong>${formatUsd(balanceDueCents)}</strong> for <strong>${bk.services?.name}</strong> (${bk.booking_number}) was due on the first day of production.</p>
-               <p>All retouched selects, gallery access, and commercial usage licenses remain locked until settled in full. Balances unpaid after <strong>Day +7</strong> automatically incur a <strong>10% late fee</strong> plus a <strong>1.5% monthly finance charge</strong>.</p>`
+               <p>All retouched selects, gallery access, and commercial usage licenses remain locked until settled in full. Balances unpaid after <strong>Day +7</strong> automatically incur a <strong>10% late fee</strong> plus a <strong>1.5% monthly finance charge</strong>.</p>
+               <p><a href="${portalUrl}" style="display:inline-block;background:#0B0B0D;color:#F6F5F0;padding:10px 18px;text-decoration:none;font-weight:600;">Settle Balance in Client Portal →</a></p>`
             );
 
             summary.dunning_notices_sent++;
@@ -174,10 +184,20 @@ serve(async (req) => {
       }
     }
 
-    return new Response(JSON.stringify({ ok: true, summary }), {
-      status: 200,
-      headers: { "Content-Type": "application/json" },
-    });
+    const didWork =
+      summary.dunning_notices_sent > 0 ||
+      summary.day8_late_fees_assessed > 0 ||
+      summary.monthly_finance_charges_assessed > 0 ||
+      summary.errors.length > 0;
+
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        ...(didWork ? {} : { skipped: "no_pending_items" }),
+        summary,
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
   } catch (err) {
     return new Response(JSON.stringify({ error: (err as Error).message, summary }), {
       status: 500,
