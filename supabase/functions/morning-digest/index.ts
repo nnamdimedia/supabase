@@ -21,6 +21,40 @@ function formatCincyDateTime(iso: string): string {
   }).format(new Date(iso));
 }
 
+function getEtDateKey(iso: string): string {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date(iso));
+  const y = parts.find((p) => p.type === "year")?.value ?? "0000";
+  const m = parts.find((p) => p.type === "month")?.value ?? "00";
+  const d = parts.find((p) => p.type === "day")?.value ?? "00";
+  return `${y}-${m}-${d}`;
+}
+
+function getEtTzShort(ms: number): string {
+  return (
+    new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/New_York",
+      timeZoneName: "short",
+    })
+      .formatToParts(new Date(ms))
+      .find((p) => p.type === "timeZoneName")?.value ?? "ET"
+  );
+}
+
+function extractNoteWindows(notes?: string | null): Array<{ starts_at: string; ends_at: string }> {
+  if (!notes) return [];
+  const out: Array<{ starts_at: string; ends_at: string }> = [];
+  const rx = /(\d{4}-\d{2}-\d{2}T[\d:.]+Z)\s*[\u2013-]\s*(\d{4}-\d{2}-\d{2}T[\d:.]+Z)/g;
+  let match: RegExpExecArray | null;
+  while ((match = rx.exec(notes)) !== null) {
+    out.push({ starts_at: match[1], ends_at: match[2] });
+  }
+  return out;
+}
 serve(async (req) => {
   const cronSecret = Deno.env.get("CRON_SECRET");
   const headerSecret = req.headers.get("x-cron-secret");
@@ -65,6 +99,65 @@ serve(async (req) => {
       );
     });
 
+    // 1B. Clause 3A Meal-Break Contingency Alerts (>5h call-to-wrap in ET)
+    const mealGroups = new Map<
+      string,
+      {
+        brand: string;
+        clientName: string;
+        dateKey: string;
+        bookingNumbers: Set<string>;
+        minStartMs: number;
+        maxEndMs: number;
+      }
+    >();
+
+    for (const bk of upcomingBookings ?? []) {
+      const brandKey = String(bk.services?.brand || bk.brand || "nmc").toLowerCase();
+      const contactKey = String(bk.contact_id || bk.id);
+      const clientName = String(bk.platform_contacts?.full_name || "Client");
+      const wins = [
+        { starts_at: bk.starts_at, ends_at: bk.ends_at },
+        ...extractNoteWindows(bk.client_notes),
+      ];
+      for (const win of wins) {
+        if (!win.starts_at || !win.ends_at) continue;
+        const sMs = new Date(win.starts_at).getTime();
+        const eMs = new Date(win.ends_at).getTime();
+        if (Number.isNaN(sMs) || Number.isNaN(eMs) || eMs <= sMs) continue;
+        const dKey = getEtDateKey(win.starts_at);
+        const gKey = `${contactKey}|${brandKey}|${dKey}`;
+        const existing = mealGroups.get(gKey);
+        if (!existing) {
+          mealGroups.set(gKey, {
+            brand: brandKey,
+            clientName,
+            dateKey: dKey,
+            bookingNumbers: new Set([String(bk.booking_number)]),
+            minStartMs: sMs,
+            maxEndMs: eMs,
+          });
+        } else {
+          existing.bookingNumbers.add(String(bk.booking_number));
+          if (sMs < existing.minStartMs) existing.minStartMs = sMs;
+          if (eMs > existing.maxEndMs) existing.maxEndMs = eMs;
+        }
+      }
+    }
+
+    const mealContingencyItems = Array.from(mealGroups.values())
+      .map((g) => ({
+        ...g,
+        spanHours: (g.maxEndMs - g.minStartMs) / 3_600_000,
+        mealCutoffIso: new Date(g.minStartMs + 6 * 3_600_000).toISOString(),
+        graceEndsIso: new Date(g.minStartMs + (6 * 60 + 12) * 60_000).toISOString(),
+        bookingList: Array.from(g.bookingNumbers).join(", "),
+      }))
+      .filter((g) => g.spanHours > 5)
+      .sort((a, b) => a.minStartMs - b.minStartMs);
+
+    const tzShort = getEtTzShort(now);
+
     // 2. Unreviewed [?] Family Calendar Holds from v_family_calendar_review_queue
     const { data: familyQueue } = await supabase
       .from("v_family_calendar_review_queue")
@@ -93,7 +186,8 @@ serve(async (req) => {
       redLightBookings.length > 0 ||
       (familyQueue ?? []).length > 0 ||
       (riskBookings ?? []).length > 0 ||
-      (openCommitments ?? []).length > 0;
+      (openCommitments ?? []).length > 0 ||
+      mealContingencyItems.length > 0;
 
     if (!hasPendingItems) {
       return new Response(
@@ -128,7 +222,7 @@ serve(async (req) => {
           return `<tr>
             <td style="padding:10px 8px;border-bottom:1px solid #262626;color:#ffffff;"><strong>${bk.booking_number}</strong><br><span style="color:#a3a3a3;font-size:12px;">${bk.services?.name} (${bk.services?.quadrant})</span></td>
             <td style="padding:10px 8px;border-bottom:1px solid #262626;color:#d4d4d4;">${bk.platform_contacts?.full_name}<br><span style="color:#a3a3a3;font-size:12px;">Zone ${bk.travel_zone ?? 0}</span></td>
-            <td style="padding:10px 8px;border-bottom:1px solid #262626;color:#d4d4d4;">${formatCincyDateTime(bk.starts_at)}</td>
+            <td style="padding:10px 8px;border-bottom:1px solid #262626;color:#d4d4d4;">${formatCincyDateTime(bk.starts_at)}${(() => { const spanH = (new Date(bk.ends_at).getTime() - new Date(bk.starts_at).getTime()) / 3_600_000; if (spanH <= 5) return ""; const cutoff = formatCincyDateTime(new Date(new Date(bk.starts_at).getTime() + 6 * 3_600_000).toISOString()); return `<br><span style="color:#fbbf24;font-size:11px;">+6h Meal Cutoff: ${cutoff}</span>`; })()}</td>
             <td style="padding:10px 8px;border-bottom:1px solid #262626;text-align:right;color:${statusColor};font-weight:600;">${bk.status.toUpperCase()}<br><span style="font-size:12px;">Due: ${formatUsd(bal)}</span></td>
           </tr>`;
         }).join("");
@@ -167,9 +261,43 @@ serve(async (req) => {
       : `<ul style="font-size:13px;color:#fca5a5;">
           ${(riskBookings ?? []).map((rb) => {
             const bal = Math.max(0, (rb.total_due_cents ?? 0) - (rb.amount_paid_cents ?? 0));
-            return `<li><strong>${rb.booking_number}</strong> (${rb.platform_contacts?.full_name}) — Status: <code>${rb.status}</code> \vert{} Unpaid:${formatUsd(bal)} | Late Fees: ${formatUsd(rb.late_fees_cents ?? 0)} \vert{} Disputed: ${formatUsd(rb.amount_disputed_cents ?? 0)}</li>`;
+            return `<li><strong>${rb.booking_number}</strong> (${rb.platform_contacts?.full_name}) — Status: <code>${rb.status}</code> | Unpaid: ${formatUsd(bal)} | Late Fees: ${formatUsd(rb.late_fees_cents ?? 0)} | Disputed: ${formatUsd(rb.amount_disputed_cents ?? 0)}</li>`;
           }).join("")}
         </ul>`;
+
+    const mealContingencyRows = mealContingencyItems.length === 0
+      ? `<p style="color:#a3a3a3;font-size:13px;">No productions over five (5) call-to-wrap hours in the next 48 hours.</p>`
+      : `<table style="width:100%;border-collapse:collapse;font-size:13px;margin-bottom:20px;background:#1a1509;border:1px solid #854d0e;">
+          <thead>
+            <tr style="border-bottom:1px solid #713f12;color:#fcd34d;text-align:left;">
+              <th style="padding:8px;">Booking / Entity</th>
+              <th style="padding:8px;">Span (Call &rarr; Wrap)</th>
+              <th style="padding:8px;">+6h Meal Cutoff</th>
+              <th style="padding:8px;text-align:right;">Grace / Policy</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${mealContingencyItems.map((m) => {
+              const isNs = m.brand.includes("nfinity");
+              const multi = m.spanHours > 24;
+              const cutoffText = multi
+                ? "Every 6h from daily call"
+                : formatCincyDateTime(m.mealCutoffIso);
+              const graceText = multi
+                ? "Multi-day (+12m grace/day)"
+                : `Ends ${formatCincyDateTime(m.graceEndsIso)}`;
+              const ruleNote = isNs
+                ? "Dry-hire: Client &bull; Staffed: $25/$35/$50"
+                : "$45 buyout &bull; Crew $25/$35/$50 &bull; Prin $75/$100/$125";
+              return `<tr>
+                <td style="padding:8px;border-bottom:1px solid #3f3011;color:#fff;"><strong>${m.bookingList}</strong><br><span style="color:#fde68a;font-size:11px;">${isNs ? "Nfinity Studios" : "Nnamdi Media"} &bull; ${m.clientName}</span></td>
+                <td style="padding:8px;border-bottom:1px solid #3f3011;color:#fef3c7;">${m.spanHours.toFixed(1)} hrs<br><span style="color:#d4d4d4;font-size:11px;">${formatCincyDateTime(new Date(m.minStartMs).toISOString())}</span></td>
+                <td style="padding:8px;border-bottom:1px solid #3f3011;color:#fbbf24;font-weight:600;">${cutoffText}</td>
+                <td style="padding:8px;border-bottom:1px solid #3f3011;text-align:right;color:#fde68a;font-size:11px;">${graceText}<br>${ruleNote}</td>
+              </tr>`;
+            }).join("")}
+          </tbody>
+        </table>`;
 
     const commitmentRows = (openCommitments ?? []).length === 0
       ? `<p style="color:#a3a3a3;font-size:13px;">No open T-24h readiness commitments due today.</p>`
@@ -183,7 +311,7 @@ serve(async (req) => {
   <div style="max-width:680px;margin:0 auto;padding:32px 24px;">
     <div style="border-bottom:1px solid #262626;padding-bottom:16px;margin-bottom:24px;">
       <div style="font-size:11px;letter-spacing:2.5px;color:#a3a3a3;">NNAMDI MEDIA GROUP // MORNING BRIEF</div>
-      <h1 style="margin:8px 0 0;font-size:22px;font-weight:500;color:#ffffff;">03:00 AM EST Pre-Departure &amp; Operations Digest</h1>
+      <h1 style="margin:8px 0 0;font-size:22px;font-weight:500;color:#ffffff;">03:00 AM ${tzShort} Pre-Departure &amp; Operations Digest</h1>
     </div>
 
     ${bannerHtml}
@@ -209,6 +337,9 @@ serve(async (req) => {
 
     <h3 style="font-size:14px;letter-spacing:1px;text-transform:uppercase;color:#a3a3a3;margin-bottom:10px;">4. Open Operational Readiness Commitments</h3>
     ${commitmentRows}
+
+    <h3 style="font-size:14px;letter-spacing:1px;text-transform:uppercase;color:#fcd34d;margin-bottom:10px;">5. Clause 3A Meal-Break Contingencies (&gt;5h Call-to-Wrap)</h3>
+    ${mealContingencyRows}
   </div>
 </body>
 </html>`;
@@ -217,8 +348,8 @@ serve(async (req) => {
     const senderEmail = Deno.env.get("BOOKING_SENDER_EMAIL") || "booking@charlesnnamdi.com";
     const founderEmail = Deno.env.get("FOUNDER_ALERT_EMAIL") || "dm@charlesnnamdi.com";
     const subject = isRedLight
-      ? `[RED LIGHT — DO NOT DISPATCH] 03:00 AM EST Morning Digest (${redLightBookings.length} Unsettled)`
-      : `[GREEN LIGHT] 03:00 AM EST Morning Digest & [?] Hold Queue (${(familyQueue ?? []).length} Pending)`;
+      ? `[RED LIGHT — DO NOT DISPATCH] 03:00 AM ${tzShort} Morning Digest (${redLightBookings.length} Unsettled)`
+      : `[GREEN LIGHT] 03:00 AM ${tzShort} Morning Digest & [?] Hold Queue (${(familyQueue ?? []).length} Pending)`;
     const encodedSubject = `=?UTF-8?B?${btoa(unescape(encodeURIComponent(subject)))}?=`;
 
     const rawMime = [
@@ -251,6 +382,7 @@ serve(async (req) => {
         upcoming_48h_count: (upcomingBookings ?? []).length,
         family_review_queue_count: (familyQueue ?? []).length,
         delinquent_or_disputed_count: (riskBookings ?? []).length,
+        meal_contingency_count: mealContingencyItems.length,
       }),
       { status: 200, headers: { "Content-Type": "application/json" } }
     );

@@ -91,20 +91,51 @@ serve(async (req) => {
     }
 
     const windowsToCheck = [
-      { starts_at: body.starts_at, ends_at: body.ends_at },
-      ...(body.additional_days ?? []),
+      {
+        resource_id: quote.service.primary_resource_id,
+        starts_at: body.starts_at,
+        ends_at: body.ends_at,
+      },
+      ...(body.additional_days ?? []).map((w) => ({
+        resource_id: quote.service.primary_resource_id,
+        starts_at: w.starts_at,
+        ends_at: w.ends_at,
+      })),
+      ...(quote.additional_services_breakdown ?? [])
+        .filter((s) => s.starts_at && s.ends_at && s.primary_resource_id)
+        .map((s) => ({
+          resource_id: s.primary_resource_id!,
+          starts_at: s.starts_at!,
+          ends_at: s.ends_at!,
+        })),
     ];
+
+    for (let i = 0; i < windowsToCheck.length; i++) {
+      for (let j = i + 1; j < windowsToCheck.length; j++) {
+        const a = windowsToCheck[i];
+        const b = windowsToCheck[j];
+        if (a.resource_id === b.resource_id) {
+          const aS = new Date(a.starts_at).getTime();
+          const aE = new Date(a.ends_at).getTime();
+          const bS = new Date(b.starts_at).getTime();
+          const bE = new Date(b.ends_at).getTime();
+          if (aS < bE && bS < aE) {
+            throw new Error("Two or more requested sessions overlap on the same resource. Please adjust call times.");
+          }
+        }
+      }
+    }
 
     for (const win of windowsToCheck) {
       const { data: slotFree } = await supabase.rpc("fn_check_slot_available", {
-        p_resource_id: quote.service.primary_resource_id,
+        p_resource_id: win.resource_id,
         p_starts_at: win.starts_at,
         p_ends_at: win.ends_at,
         p_custom_buffer_before: quote.travel.buffer_before_mins,
         p_custom_buffer_after: quote.travel.buffer_after_mins,
       });
       if (!slotFree) {
-        throw new Error("One or more requested windows are no longer available—another reservation was secured first.");
+        throw new Error("One or more requested windows are no longer available\u2014another reservation was secured first.");
       }
     }
 
@@ -115,7 +146,18 @@ serve(async (req) => {
             .join("; ")}]`
         : null;
 
-    const mergedNotes = [body.client_notes, multiDayNote].filter(Boolean).join("\n");
+    const sessionStackNote =
+      (quote.additional_services_breakdown ?? []).length > 0
+        ? `[ADDITIONAL SESSIONS (${quote.additional_services_breakdown.length}): ${quote.additional_services_breakdown
+            .map((s, idx) =>
+              s.starts_at && s.ends_at
+                ? `S${idx + 2} ${s.name} ${s.starts_at}\u2013${s.ends_at}`
+                : `S${idx + 2} ${s.name} (${s.hours}h)`
+            )
+            .join("; ")}]`
+        : null;
+
+    const mergedNotes = [body.client_notes, multiDayNote, sessionStackNote].filter(Boolean).join("\n");
 
     const { data: booking, error: holdErr } = await supabase.rpc(
       "fn_create_booking_hold",
@@ -145,6 +187,21 @@ serve(async (req) => {
         timezone: "America/New_York",
       }));
       await supabase.from("resource_blocks").insert(multiDayBlocks);
+    }
+    const stackedBlocks = (quote.additional_services_breakdown ?? [])
+      .filter((s) => s.starts_at && s.ends_at && s.primary_resource_id)
+      .map((s, idx) => ({
+        resource_id: s.primary_resource_id,
+        block_source: "booking_multiday",
+        status: "active",
+        review_status: "not_required",
+        blocked_range: `[${new Date(s.starts_at!).toISOString()},${new Date(s.ends_at!).toISOString()})`,
+        summary: `${booking.booking_number} \u2014 Session ${idx + 2}: ${s.name} (${fullName})`,
+        external_event_id: `${booking.id}-sess-${idx + 2}`,
+        timezone: "America/New_York",
+      }));
+    if (stackedBlocks.length > 0) {
+      await supabase.from("resource_blocks").insert(stackedBlocks);
     }
 
     const paidAddons = quote.addons_breakdown.filter((a) => a.addon_id !== null);

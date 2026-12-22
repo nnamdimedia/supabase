@@ -28,7 +28,7 @@ export interface AdditionalDayInput {
 
 export interface QuoteInput {
   service_id: string;
-  additional_services?: Array<{ service_id: string; hours?: number; quantity?: number }>;
+  additional_services?: Array<{ service_id: string; hours?: number; quantity?: number; starts_at?: string; ends_at?: string }>;
   additional_days?: AdditionalDayInput[];
   starts_at: string;
   ends_at: string;
@@ -57,6 +57,10 @@ export interface CalculatedQuote {
     hours: number;
     unit_rate_cents: number;
     total_cents: number;
+    starts_at?: string;
+    ends_at?: string;
+    primary_resource_id?: string;
+    overtime_cents?: number;
   }>;
   total_days: number;
   additional_days_breakdown: Array<{
@@ -369,8 +373,45 @@ export async function calculateBookingQuote(
     for (const item of input.additional_services) {
       const extra = extraMap.get(item.service_id);
       if (!extra) continue;
-      const itemHours = item.hours ?? hours;
+      if (extra.brand && service.brand && extra.brand !== service.brand) {
+        throw new Error(
+          "Cross-brand services must be booked separately under their respective entity."
+        );
+      }
       const qty = Math.max(1, item.quantity ?? 1);
+      let itemHours = item.hours ?? hours;
+      let itemOvertimeCents = 0;
+
+      if (item.starts_at && item.ends_at) {
+        const eStart = new Date(item.starts_at);
+        const eEnd = new Date(item.ends_at);
+        const eHours = (eEnd.getTime() - eStart.getTime()) / 3_600_000;
+        if (Number.isNaN(eHours) || eHours <= 0 || eHours * 60 < extra.min_duration_mins) {
+          throw new Error(
+            `${extra.name} requires a minimum duration of ${extra.min_duration_mins} minutes.`
+          );
+        }
+        const eOt = evaluateWindowOvertime(
+          eStart,
+          eEnd,
+          extra.base_rate_cents,
+          Boolean(extra.is_hourly)
+        );
+        if (extra.is_hourly && eOt.touchesConcierge && eHours < 4) {
+          throw new Error(
+            `${extra.name}: Concierge [Overnight] Hours (12:00 AM \u2013 8:00 AM) require a four (4) hour minimum.`
+          );
+        }
+        if (extra.is_hourly && eOt.touchesLateExtended && eHours < 3) {
+          throw new Error(
+            `${extra.name}: Late Extended Hours (10:00 PM \u2013 12:00 AM) require a three (3) hour minimum.`
+          );
+        }
+        itemHours = eHours;
+        itemOvertimeCents = eOt.surchargeCents * qty;
+        overtimeSurchargeCents += itemOvertimeCents;
+      }
+
       const lineTotal = extra.is_hourly
         ? Math.round(extra.base_rate_cents * itemHours * qty)
         : Math.round(extra.base_rate_cents * qty);
@@ -382,6 +423,10 @@ export async function calculateBookingQuote(
         hours: itemHours,
         unit_rate_cents: extra.base_rate_cents,
         total_cents: lineTotal,
+        ...(item.starts_at ? { starts_at: item.starts_at } : {}),
+        ...(item.ends_at ? { ends_at: item.ends_at } : {}),
+        primary_resource_id: extra.primary_resource_id,
+        overtime_cents: itemOvertimeCents,
       });
     }
   }
