@@ -14,6 +14,170 @@ const STRIPE_SECRET_KEY = Deno.env.get("STRIPE_SECRET_KEY")!;
 const STRIPE_WEBHOOK_SECRET = Deno.env.get("STRIPE_WEBHOOK_SECRET") ?? "";
 const FOUNDER_EMAIL = Deno.env.get("FOUNDER_ALERT_EMAIL") || "dm@charlesnnamdi.com";
 
+const NMC_MANAGING_AGENT_EMAIL =
+  Deno.env.get("NMC_MANAGING_AGENT_EMAIL") || "sloane.yamaris@charlesnnamdi.com";
+const NS_MANAGING_AGENT_EMAIL =
+  Deno.env.get("NS_MANAGING_AGENT_EMAIL") || "concierge@nfinitystudios.com";
+
+function parseEmailList(raw?: string | null): string[] {
+  return String(raw || "")
+    .split(",")
+    .map((e) => e.trim())
+    .filter(Boolean);
+}
+
+function dedupeEmails(emails: string[]): string[] {
+  const seen = new Map<string, string>();
+  for (const raw of emails) {
+    const clean = raw.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) seen.set(key, clean);
+  }
+  return Array.from(seen.values());
+}
+
+function getEtDateKey(date: Date): string {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(date);
+  const y = parts.find((p) => p.type === "year")?.value ?? "0000";
+  const m = parts.find((p) => p.type === "month")?.value ?? "00";
+  const d = parts.find((p) => p.type === "day")?.value ?? "00";
+  return `${y}-${m}-${d}`;
+}
+
+function formatEtDateTime(date: Date): string {
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZoneName: "short",
+  }).format(date);
+}
+
+async function dispatchMealContingencyAlert(
+  supabase: SupabaseClient,
+  bk: {
+    id: string;
+    booking_number: string;
+    contact_id?: string | null;
+    starts_at: string;
+    ends_at: string;
+  },
+  brand: string,
+  clientInfo: { full_name?: string; email?: string } | null
+): Promise<void> {
+  if (!bk.starts_at || !bk.ends_at) return;
+
+  const targetDateKey = getEtDateKey(new Date(bk.starts_at));
+  const sameDayRows: Array<{
+    id: string;
+    booking_number: string;
+    starts_at: string;
+    ends_at: string;
+  }> = [bk];
+
+  if (bk.contact_id) {
+    const windowStart = new Date(new Date(bk.starts_at).getTime() - 24 * 3_600_000).toISOString();
+    const windowEnd = new Date(new Date(bk.ends_at).getTime() + 24 * 3_600_000).toISOString();
+    const { data: siblings } = await supabase
+      .from("bookings")
+      .select("id, booking_number, starts_at, ends_at, status")
+      .eq("contact_id", bk.contact_id)
+      .eq("brand", brand)
+      .neq("id", bk.id)
+      .in("status", ["confirmed", "ach_clearing", "pending_payment"])
+      .lt("starts_at", windowEnd)
+      .gt("ends_at", windowStart);
+
+    for (const row of siblings ?? []) {
+      if (row.starts_at && getEtDateKey(new Date(row.starts_at)) === targetDateKey) {
+        sameDayRows.push(row);
+      }
+    }
+  }
+
+  let minStartMs = Infinity;
+  let maxEndMs = -Infinity;
+  for (const row of sameDayRows) {
+    const s = new Date(row.starts_at).getTime();
+    const e = new Date(row.ends_at).getTime();
+    if (Number.isNaN(s) || Number.isNaN(e)) continue;
+    if (s < minStartMs) minStartMs = s;
+    if (e > maxEndMs) maxEndMs = e;
+  }
+
+  if (!Number.isFinite(minStartMs) || !Number.isFinite(maxEndMs) || maxEndMs <= minStartMs) {
+    return;
+  }
+
+  const spanHours = (maxEndMs - minStartMs) / 3_600_000;
+  if (spanHours <= 5) return;
+
+  const isNfinity = brand.toLowerCase().includes("nfinity");
+  const recipients = dedupeEmails(
+    isNfinity
+      ? [
+          NS_MANAGING_AGENT_EMAIL,
+          FOUNDER_EMAIL,
+          ...parseEmailList(Deno.env.get("NS_CREW_ALERT_EMAILS")),
+        ]
+      : [
+          NMC_MANAGING_AGENT_EMAIL,
+          FOUNDER_EMAIL,
+          ...parseEmailList(Deno.env.get("NMC_CREW_ALERT_EMAILS")),
+        ]
+  );
+
+  if (recipients.length === 0) return;
+
+  const entity = resolveBrandSender(brand);
+  const mealCutoffDt = new Date(minStartMs + 6 * 3_600_000);
+  const graceCutoffDt = new Date(mealCutoffDt.getTime() + 12 * 60_000);
+  const bookingList = sameDayRows.map((r) => r.booking_number).join(", ");
+  const isMultiDay = spanHours > 24;
+
+  const scheduleSummaryHtml = isMultiDay
+    ? `<li><strong>Production Span:</strong> Multi-day engagement (${spanHours.toFixed(1)} total elapsed hrs) &mdash; enforce 30-min meal break every 6 hrs from each day&apos;s Earliest Call Time</li>`
+    : `<li><strong>Call-to-Wrap Span:</strong> ${spanHours.toFixed(1)} hrs (${sameDayRows.length} ${sameDayRows.length === 1 ? "session" : "sessions"})</li>
+       <li><strong>6-Hour Meal Break Cutoff:</strong> ${formatEtDateTime(mealCutoffDt)}</li>
+       <li><strong>12-Min Courtesy Grace Ends:</strong> ${formatEtDateTime(graceCutoffDt)}</li>`;
+
+  const penaltySummaryHtml = isNfinity
+    ? `<p style="font-size:12.5px;margin:12px 0 0;"><strong>Dry-Hire vs. Staffed Contingency:</strong> Unstaffed Stage 08 rentals leave crew meals and penalties with Client (Producer of Record). If Nfinity personnel are on call (Stage Manager / Studio Assistant / overnight Concierge), confirm catering or $45.00 buyout/person and enforce the 30-min break before Hour 6 (Support Crew penalties: $25 / $35 / $50 per 30-min interval or fraction).</p>`
+    : `<p style="font-size:12.5px;margin:12px 0 0;"><strong>Action Required &mdash; Catering &amp; Escalator:</strong> Confirm on-set hot meal (dietary needs 24 hrs prior) or $45.00/crew buyout plus uninterrupted 30-min seated break (60 min if uncatered). Missed-break penalties per 30-min interval (or fraction): <strong>Support Crew / HMU / Stylist $25 / $35 / $50</strong> &bull; <strong>Principal / Shooting Station $75 / $100 / $125</strong> (in addition to base, 1.5&times;, 2.0&times;, and OT).</p>`;
+
+  await sendBrandEmail({
+    brand,
+    category: "meal_contingency_alert",
+    to: recipients,
+    subject: `[MEAL CONTINGENCY >5H] ${bookingList} (${targetDateKey})`,
+    referenceCode: bk.booking_number,
+    idempotencyKey: `meal-contingency-${bk.id}-${Math.round(spanHours * 10)}`,
+    html: `<div style="font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;max-width:620px;color:#111;line-height:1.6;">
+      <p style="font-size:10px;letter-spacing:0.18em;text-transform:uppercase;color:#A14B00;margin:0 0 6px;">INTERNAL OPERATIONS ALERT &bull; CLAUSE 3A CONTINGENCY</p>
+      <h2 style="margin:0 0 12px;">${bookingList}</h2>
+      <p style="margin:0 0 12px;">A confirmed <strong>${entity.displayBrand}</strong> production exceeds the five (5) hour continuous call-to-wrap threshold. Personnel and managing agent are notified for break and catering scheduling.</p>
+      <ul style="margin:0 0 12px;padding-left:18px;font-size:13px;">
+        <li><strong>Client:</strong> ${clientInfo?.full_name ?? "Client"} (${clientInfo?.email ?? "no email on file"})</li>
+        <li><strong>Earliest Call Time:</strong> ${formatEtDateTime(new Date(minStartMs))}</li>
+        <li><strong>Latest Production Wrap:</strong> ${formatEtDateTime(new Date(maxEndMs))}</li>
+        ${scheduleSummaryHtml}
+      </ul>
+      ${penaltySummaryHtml}
+      <p style="font-size:11px;color:#666;margin:14px 0 0;">Internal notice only &bull; ${entity.legalName}</p>
+    </div>`,
+  });
+}
+
 export function mintLicenseCertificateId(
   brand: string,
   slugOrCode: string,
@@ -254,6 +418,9 @@ async function settleBookingPayment(
         </div>`,
       });
     }
+
+    // C. Internal Clause 3A Meal-Break & Penalty Contingency Alert (>5h call-to-wrap)
+    await dispatchMealContingencyAlert(supabase, bk, brand, clientInfo);
   }
 }
 
