@@ -178,7 +178,6 @@ function evaluateWindowOvertime(
   return { surchargeCents, touchesConcierge, touchesLateExtended };
 }
 
-const STUDIO_ORIGIN_COORDS = { latitude: 39.128732, longitude: -84.5359483 };
 
 async function computeGoogleRoute(
   destination: string
@@ -537,7 +536,7 @@ export async function calculateBookingQuote(
 
     if (miles <= 25) {
       travel = {
-        zone: 2,
+        zone: 1,
         distance_miles: miles,
         duration_mins: minutes,
         fee_cents: 0,
@@ -548,7 +547,7 @@ export async function calculateBookingQuote(
       };
     } else if (miles <= 60) {
       travel = {
-        zone: 3,
+        zone: 2,
         distance_miles: miles,
         duration_mins: minutes,
         fee_cents: 25000 + mileageCents,
@@ -559,7 +558,7 @@ export async function calculateBookingQuote(
       };
     } else if (miles <= 120) {
       travel = {
-        zone: 4,
+        zone: 3,
         distance_miles: miles,
         duration_mins: minutes,
         fee_cents: 50000 + mileageCents,
@@ -571,7 +570,7 @@ export async function calculateBookingQuote(
     } else if (miles <= 300) {
       const isDeepZone3 = miles > 180;
       travel = {
-        zone: 5,
+        zone: 4,
         distance_miles: miles,
         duration_mins: minutes,
         fee_cents: 75000 + mileageCents,
