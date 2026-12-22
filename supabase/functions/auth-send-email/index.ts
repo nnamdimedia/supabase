@@ -1,4 +1,4 @@
-﻿/**
+/**
  * @purpose Supabase Send Email Auth Hook dispatching brand-isolated 6-digit OTP credentials via Resend.
  * @invariants Verifies Standard Webhooks signature via SEND_EMAIL_HOOK_SECRET, detects NMC vs Nfinity from redirect_to, and omits {Full Code} cleanly when absent.
  * @touches Supabase Auth Hooks, _shared/mailer.ts, Resend API
@@ -67,14 +67,14 @@ function buildAuthEmailContent(params: {
           Or open directly on this device: <a href="${params.verifyUrl}" style="color:#0D0D0E;text-decoration:underline;">Enter Production Portal</a>
         </p>
         <div style="margin-top:28px;padding-top:14px;border-top:1px solid #DCDAD2;font-size:10px;letter-spacing:0.12em;text-transform:uppercase;color:#5C5B57;">
-          Nfinity Studios, LLC · 2530 Spring Grove Ave, 2nd Floor · Cincinnati, OH
+          Nfinity Studios, LLC; 2530 Spring Grove Avenue, Suite #2G; Cincinnati, Ohio 45214
         </div>
       </div>`,
     };
   }
 
   return {
-    subject: `AuraFolio${codeSegment} | Nnamdi Media Viewing Galleria`,
+    subject: `AuraFolio${codeSegment} | Viewing Gallery`,
     html: `<div style="font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;max-width:560px;margin:0 auto;padding:36px 28px;background:#0B0B0D;color:#F6F5F0;border:1px solid #26262B;line-height:1.6;">
       <div style="font-size:10px;letter-spacing:0.22em;text-transform:uppercase;color:#9E9C95;margin-bottom:18px;">
         N N A M D I &nbsp; M E D I A &nbsp; · &nbsp; A U R A F O L I O
@@ -88,10 +88,10 @@ function buildAuthEmailContent(params: {
         </span>
       </div>
       <p style="font-size:12px;color:#9E9C95;margin:20px 0 0;">
-        Or open directly on this device: <a href="${params.verifyUrl}" style="color:#F6F5F0;text-decoration:underline;">Enter Viewing Galleria</a>
+        Or open directly on this device: <a href="${params.verifyUrl}" style="color:#F6F5F0;text-decoration:underline;">Enter Viewing Gallery</a>
       </p>
       <div style="margin-top:28px;padding-top:14px;border-top:1px solid #26262B;font-size:10px;letter-spacing:0.12em;text-transform:uppercase;color:#9E9C95;">
-        Nnamdi Media Consultants, LLC · Viewing Galleria
+        Nnamdi Media Consultants, LLC
       </div>
     </div>`,
   };

@@ -10,6 +10,9 @@ import { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 const STUDIO_ORIGIN = "2541 Cook St, Cincinnati, OH 45214";
 const IRS_MILEAGE_CENTS = 76;
 
+// Origin: exact 2541 Cook Street entrance pin (matches mapLinks.ts)
+const STUDIO_ORIGIN_COORDS = { latitude: 39.128732, longitude: -84.5359483 };
+
 export type PaymentRail =
   | "card"
   | "us_bank_account"
@@ -175,43 +178,62 @@ function evaluateWindowOvertime(
   return { surchargeCents, touchesConcierge, touchesLateExtended };
 }
 
+const STUDIO_ORIGIN_COORDS = { latitude: 39.128732, longitude: -84.5359483 };
+
 async function computeGoogleRoute(
   destination: string
 ): Promise<{ miles: number; minutes: number }> {
   const apiKey = Deno.env.get("GOOGLE_MAPS_API_KEY");
   if (!apiKey) throw new Error("Missing GOOGLE_MAPS_API_KEY secret");
 
-  const res = await fetch(
-    "https://routes.googleapis.com/directions/v2:computeRoutes",
-    {
+  const endpoint = "https://routes.googleapis.com/directions/v2:computeRoutes";
+  const headers = {
+    "Content-Type": "application/json",
+    "X-Goog-Api-Key": apiKey,
+    "X-Goog-FieldMask": "routes.distanceMeters,routes.duration,routes.description",
+  };
+  const baseBody = {
+    origin: { location: { latLng: STUDIO_ORIGIN_COORDS } },
+    destination: { address: destination },
+    travelMode: "DRIVE",
+    routingPreference: "TRAFFIC_UNAWARE",
+    computeAlternativeRoutes: true,
+  };
+
+  const [primaryRes, surfaceRes] = await Promise.all([
+    fetch(endpoint, { method: "POST", headers, body: JSON.stringify(baseBody) }),
+    fetch(endpoint, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Goog-Api-Key": apiKey,
-        "X-Goog-FieldMask": "routes.distanceMeters,routes.duration",
-      },
-      body: JSON.stringify({
-        origin: { address: STUDIO_ORIGIN },
-        destination: { address: destination },
-        travelMode: "DRIVE",
-        routingPreference: "TRAFFIC_AWARE",
-      }),
-    }
-  );
+      headers,
+      body: JSON.stringify({ ...baseBody, routeModifiers: { avoidHighways: true } }),
+    }).catch(() => null),
+  ]);
 
-  if (!res.ok) throw new Error(`Google Routes API error: ${await res.text()}`);
-
-  const data = await res.json();
-  const route = data.routes?.[0];
-  if (!route) {
-    throw new Error(
-      "Unable to calculate driving route to the provided location address"
-    );
+  if (!primaryRes.ok) {
+    throw new Error(`Google Routes API error: ${await primaryRes.text()}`);
   }
 
-  const miles = Number(((route.distanceMeters ?? 0) / 1609.344).toFixed(2));
-  const seconds =
-    parseInt(String(route.duration ?? "0s").replace("s", ""), 10) || 0;
+  const primaryData = await primaryRes.json();
+  const candidates: Array<{ distanceMeters?: number; duration?: string }> = [
+    ...(primaryData.routes ?? []),
+  ];
+  if (surfaceRes && surfaceRes.ok) {
+    const surfaceData = await surfaceRes.json();
+    candidates.push(...(surfaceData.routes ?? []));
+  }
+
+  const valid = candidates.filter(
+    (r) => typeof r.distanceMeters === "number" && r.distanceMeters! > 0
+  );
+  if (valid.length === 0) {
+    throw new Error("Unable to calculate driving route to the provided location address.");
+  }
+
+  const shortest = valid.reduce((best, curr) =>
+    curr.distanceMeters! < best.distanceMeters! ? curr : best
+  );
+  const miles = Number((shortest.distanceMeters! / 1609.344).toFixed(2));
+  const seconds = parseInt(String(shortest.duration ?? "0s").replace("s", ""), 10) || 0;
   return { miles, minutes: Math.ceil(seconds / 60) };
 }
 
@@ -492,7 +514,7 @@ export async function calculateBookingQuote(
   const baseBufBefore = service.resources?.default_buffer_before_mins ?? 0;
   const baseBufAfter = service.resources?.default_buffer_after_mins ?? 30;
   let travel = {
-    zone: 0,
+    zone: 1,
     distance_miles: 0,
     duration_mins: 0,
     fee_cents: 0,
@@ -515,7 +537,7 @@ export async function calculateBookingQuote(
 
     if (miles <= 25) {
       travel = {
-        zone: 0,
+        zone: 2,
         distance_miles: miles,
         duration_mins: minutes,
         fee_cents: 0,
@@ -526,7 +548,7 @@ export async function calculateBookingQuote(
       };
     } else if (miles <= 60) {
       travel = {
-        zone: 1,
+        zone: 3,
         distance_miles: miles,
         duration_mins: minutes,
         fee_cents: 25000 + mileageCents,
@@ -537,7 +559,7 @@ export async function calculateBookingQuote(
       };
     } else if (miles <= 120) {
       travel = {
-        zone: 2,
+        zone: 4,
         distance_miles: miles,
         duration_mins: minutes,
         fee_cents: 50000 + mileageCents,
@@ -549,7 +571,7 @@ export async function calculateBookingQuote(
     } else if (miles <= 300) {
       const isDeepZone3 = miles > 180;
       travel = {
-        zone: 3,
+        zone: 5,
         distance_miles: miles,
         duration_mins: minutes,
         fee_cents: 75000 + mileageCents,
@@ -562,7 +584,7 @@ export async function calculateBookingQuote(
       };
     } else {
       travel = {
-        zone: 4,
+        zone: 5,
         distance_miles: miles,
         duration_mins: minutes,
         fee_cents: 145000,
