@@ -753,29 +753,9 @@ export async function calculateBookingQuote(
       : "customer_balance";
   }
 
-  // 9. ACH Settlement Credits & Complimentary Amenity Packages (zero "Tier" labels)
-  let achPerkLabel: string | null = null;
-  let achSettlementCreditCents = 0;
-
-  if (preliminaryDepositCents >= 750000) {
-    achPerkLabel = "Direct Bank Settlement Credit (-$150.00)";
-    if (input.selected_rail === "us_bank_account") achSettlementCreditCents = 15000;
-  } else if (preliminaryDepositCents >= 500000) {
-    achPerkLabel = "Direct Bank Settlement Credit (-$100.00)";
-    if (input.selected_rail === "us_bank_account") achSettlementCreditCents = 10000;
-  } else if (
-    service.brand === "nmc" &&
-    service.quadrant === "AB" &&
-    baseSubtotalCents >= 260000
-  ) {
-    achPerkLabel =
-      "Complimentary Priority 48-Hour Expedited First-Look Gallery ($780+ Value)";
-  } else if (service.brand === "nmc" && baseSubtotalCents >= 160000) {
-    achPerkLabel =
-      "Complimentary 300 DPI High-Definition Master Print Files ($350 Value)";
-  } else if (service.brand === "nfinity" && hours >= 8) {
-    achPerkLabel = "Complimentary Studio Lighting Upgrade ($120 Value)";
-  }
+  // 9. ACH Settlement Credits (all automated giveaways removed)
+  const achPerkLabel: string | null = null;
+  const achSettlementCreditCents = 0;
 
   const totalDueCents = Math.max(
     0,
