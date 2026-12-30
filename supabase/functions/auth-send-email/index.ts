@@ -45,12 +45,32 @@ function buildAuthEmailContent(params: {
   fullCode: string;
   token: string;
   verifyUrl: string;
+  actionType?: string;
 }): { subject: string; html: string } {
   const codeSegment = params.fullCode ? ` ${params.fullCode}` : "";
+  if (params.actionType === "recovery") {
+    const isNs = params.brand === "nfinity";
+    const bg = isNs ? "#F6F5F0" : "#0B0B0D";
+    const ink = isNs ? "#0D0D0E" : "#F6F5F0";
+    const muted = isNs ? "#5C5B57" : "#9E9C95";
+    const border = isNs ? "#DCDAD2" : "#26262B";
+    const boxBg = isNs ? "#FFFFFF" : "#141418";
+    return {
+      subject: isNs ? "Nfinity Studios | Password Reset Credential" : "Nnamdi Media | Password Reset Credential",
+      html: `<div style="font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;max-width:560px;margin:0 auto;padding:36px 28px;background:${bg};color:${ink};border:1px solid ${border};line-height:1.6;">
+        <div style="font-size:10px;letter-spacing:0.22em;text-transform:uppercase;color:${muted};margin-bottom:18px;">${isNs ? "N F I N I T Y &nbsp; S T U D I O S" : "N N A M D I &nbsp; M E D I A"}</div>
+        <p style="font-size:15px;margin:0 0 20px;color:${ink};">Enter the six (6) digit verification code below inside your login screen to set a new password:</p>
+        <div style="text-align:center;margin:24px 0;padding:18px 16px;background:${boxBg};border:1px solid ${border};">
+          <span style="font-family:'JetBrains Mono',ui-monospace,monospace;font-size:32px;font-weight:700;letter-spacing:0.28em;color:${ink};">${params.token}</span>
+        </div>
+        <p style="font-size:12px;color:${muted};margin:16px 0 0;">Or verify directly on this device: <a href="${params.verifyUrl}" style="color:${ink};text-decoration:underline;">Continue Password Reset</a></p>
+      </div>`,
+    };
+  }
 
   if (params.brand === "nfinity") {
     return {
-      subject: `AuraFolio${codeSegment} | Nfinity Studios Portal`,
+      subject: `Nfinity Studios${codeSegment} | Production Portal`,
       html: `<div style="font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;max-width:560px;margin:0 auto;padding:36px 28px;background:#F6F5F0;color:#0D0D0E;border:1px solid #DCDAD2;line-height:1.6;">
         <div style="font-size:10px;letter-spacing:0.22em;text-transform:uppercase;color:#5C5B57;margin-bottom:18px;">
           N F I N I T Y &nbsp; S T U D I O S
@@ -156,6 +176,7 @@ serve(async (req) => {
         fullCode,
         token: item.token,
         verifyUrl,
+        actionType,
       });
 
       const res = await sendBrandEmail({

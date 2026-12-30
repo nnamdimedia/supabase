@@ -5,7 +5,8 @@
  */
 import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import Stripe from "https://esm.sh/stripe@17.3.0?target=deno";
+import type Stripe from "https://esm.sh/stripe@17.3.0?target=deno";
+import { getStripeForBrand } from "../_shared/stripe.ts";
 import { buildCorsHeaders } from "../_shared/cors.ts";
 import { calculateBookingQuote, PaymentRail, QuoteInput } from "../_shared/pricing.ts";
 
@@ -251,9 +252,7 @@ serve(async (req) => {
 
     if (updErr) throw updErr;
 
-    const stripe = new Stripe(Deno.env.get("STRIPE_SECRET_KEY")!, {
-      apiVersion: "2024-06-20",
-    });
+    const stripe = getStripeForBrand(quote?.service?.brand || body?.brand);
 
     if (quote.net_terms_days > 0) {
       const customer = await stripe.customers.create({

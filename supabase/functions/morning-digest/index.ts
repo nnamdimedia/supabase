@@ -1,6 +1,6 @@
 import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { getGoogleAccessToken, toBase64Url } from "../_shared/google-auth.ts";
+import { sendBrandEmail } from "../_shared/mailer.ts";
 
 function formatUsd(cents: number): string {
   return `$${(cents / 100).toLocaleString("en-US", {
@@ -54,6 +54,30 @@ function extractNoteWindows(notes?: string | null): Array<{ starts_at: string; e
     out.push({ starts_at: match[1], ends_at: match[2] });
   }
   return out;
+}
+async function buildHoldActionUrl(
+  baseUrl: string,
+  secret: string,
+  ref: string,
+  refType: string,
+  summary: string,
+  action: "confirm" | "maybe" | "decline"
+): Promise<string> {
+  const exp = String(Date.now() + 72 * 3_600_000);
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sigBuf = await crypto.subtle.sign("HMAC", key, enc.encode(`${ref}|${refType}|${summary}|${action}|${exp}`));
+  const sig = Array.from(new Uint8Array(sigBuf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  const params = new URLSearchParams({ action, ref, ref_type: refType, summary, exp, sig });
+  return `${baseUrl}/functions/v1/hold-action?${params.toString()}`;
 }
 serve(async (req) => {
   const cronSecret = Deno.env.get("CRON_SECRET");
@@ -186,7 +210,7 @@ serve(async (req) => {
       redLightBookings.length > 0 ||
       (familyQueue ?? []).length > 0 ||
       (riskBookings ?? []).length > 0 ||
-      (openCommitments ?? []).length > 0 ||
+      /* generic CRM commitments excluded per C9 */
       mealContingencyItems.length > 0;
 
     if (!hasPendingItems) {
@@ -205,12 +229,12 @@ serve(async (req) => {
     const bannerHtml = isRedLight
       ? `<div style="background:#450a0a;border:2px solid #ef4444;padding:18px;margin-bottom:24px;">
            <div style="font-size:12px;letter-spacing:2px;color:#fca5a5;font-weight:700;">PRE-DEPARTURE DISPATCH GATE</div>
-           <h2 style="margin:6px 0;color:#ffffff;font-size:20px;">RED LIGHT — DO NOT PACK / DO NOT TRAVEL (${redLightBookings.length} UNSETTLED)</h2>
+           <h2 style="margin:6px 0;color:#ffffff;font-size:20px;">RED LIGHT — DO NOT PACK / DO NOT TRAVEL [${redLightBookings.length} UNSETTLED]</h2>
            <p style="margin:0;color:#fecaca;font-size:13px;">One or more calls within the next 24 hours have unsettled funds or active stand-downs. Do not mobilize until cleared in Stripe/SovereignEngine.</p>
          </div>`
       : `<div style="background:#052e16;border:2px solid #22c55e;padding:18px;margin-bottom:24px;">
            <div style="font-size:12px;letter-spacing:2px;color:#86efac;font-weight:700;">PRE-DEPARTURE DISPATCH GATE</div>
-           <h2 style="margin:6px 0;color:#ffffff;font-size:20px;">GREEN LIGHT — CLEARED FOR DISPATCH ($0 UNSETTLED)</h2>
+           <h2 style="margin:6px 0;color:#ffffff;font-size:20px;">GREEN LIGHT — CLEARED FOR DISPATCH [$0 UNSETTLED]</h2>
            <p style="margin:0;color:#bbf7d0;font-size:13px;">All calls within the next 24 hours are 100% settled or net-terms approved.</p>
          </div>`;
 
@@ -227,32 +251,51 @@ serve(async (req) => {
           </tr>`;
         }).join("");
 
+    const supaBaseUrl = (Deno.env.get("SUPABASE_URL") || "").replace(/\/$/, "");
+    const familyTableRows = await Promise.all(
+      (familyQueue ?? []).map(async (fh) => {
+        const minsLeft = fh.hold_expires_at
+          ? Math.max(0, Math.round((new Date(fh.hold_expires_at).getTime() - now) / 60_000))
+          : null;
+        const conflictBadge = fh.has_booking_conflict
+          ? `<span style="background:#991b1b;color:#fecaca;padding:2px 6px;font-size:11px;margin-left:6px;">CLIENT CONFLICT</span>`
+          : "";
+        const holdRef = String(fh.google_event_id || fh.external_event_id || fh.block_id || fh.id || "");
+        const holdRefType = fh.google_event_id
+          ? "google_event_id"
+          : fh.external_event_id
+          ? "external_event_id"
+          : "id";
+        const holdSummary = String(fh.event_summary || "Family Hold");
+        const [confirmUrl, maybeUrl, declineUrl] = await Promise.all([
+          buildHoldActionUrl(supaBaseUrl, cronSecret, holdRef, holdRefType, holdSummary, "confirm"),
+          buildHoldActionUrl(supaBaseUrl, cronSecret, holdRef, holdRefType, holdSummary, "maybe"),
+          buildHoldActionUrl(supaBaseUrl, cronSecret, holdRef, holdRefType, holdSummary, "decline"),
+        ]);
+        return `<tr>
+          <td style="padding:10px 8px;border-bottom:1px solid #262626;color:#ffffff;">${holdSummary}${conflictBadge}<br><span style="color:#a3a3a3;font-size:11px;">${(fh.affected_resources ?? []).join(", ")}</span></td>
+          <td style="padding:10px 8px;border-bottom:1px solid #262626;color:#d4d4d4;">${formatCincyDateTime(fh.starts_at)}<br><span style="color:#fbbf24;font-size:11px;">${minsLeft !== null ? `${minsLeft}m left` : "Pending"}</span></td>
+          <td style="padding:10px 8px;border-bottom:1px solid #262626;text-align:right;white-space:nowrap;">
+            <a href="${confirmUrl}" style="display:inline-block;background:#1E4D3B;color:#F6F5F0;padding:6px 10px;text-decoration:none;font-size:11px;font-weight:600;margin-left:4px;">Confirm [!]</a>
+            <a href="${maybeUrl}" style="display:inline-block;background:#8C6D2E;color:#F6F5F0;padding:6px 10px;text-decoration:none;font-size:11px;font-weight:600;margin-left:4px;">Maybe</a>
+            <a href="${declineUrl}" style="display:inline-block;background:#8B1E24;color:#F6F5F0;padding:6px 10px;text-decoration:none;font-size:11px;font-weight:600;margin-left:4px;">Decline [0]</a>
+          </td>
+        </tr>`;
+      })
+    );
+
     const familyRows = (familyQueue ?? []).length === 0
       ? `<p style="color:#a3a3a3;font-size:13px;">Zero unreviewed <code>[?]</code> Family Calendar holds in queue.</p>`
-      : `<table style="width:100%;border-collapse:collapse;font-size:13px;margin-bottom:20px;">
+      : `<table style="width:100%;border-collapse:collapse;font-size:13px;margin-bottom:20px;background:#141414;border:1px solid #262626;">
           <thead>
             <tr style="border-bottom:1px solid #333;color:#a3a3a3;text-align:left;">
-              <th style="padding:8px;">Hold Event</th>
+              <th style="padding:8px;">Hold Event / Resources</th>
               <th style="padding:8px;">Window</th>
-              <th style="padding:8px;">Affected Resources</th>
-              <th style="padding:8px;text-align:right;">Auto-Release Countdown</th>
+              <th style="padding:8px;text-align:right;">Action</th>
             </tr>
           </thead>
           <tbody>
-            ${(familyQueue ?? []).map((fh) => {
-              const minsLeft = fh.hold_expires_at
-                ? Math.max(0, Math.round((new Date(fh.hold_expires_at).getTime() - now) / 60_000))
-                : null;
-              const conflictBadge = fh.has_booking_conflict
-                ? `<span style="background:#991b1b;color:#fecaca;padding:2px 6px;font-size:11px;margin-left:6px;">CLIENT CONFLICT</span>`
-                : "";
-              return `<tr>
-                <td style="padding:8px;border-bottom:1px solid #262626;color:#ffffff;">${fh.event_summary}${conflictBadge}</td>
-                <td style="padding:8px;border-bottom:1px solid #262626;color:#d4d4d4;">${formatCincyDateTime(fh.starts_at)}</td>
-                <td style="padding:8px;border-bottom:1px solid #262626;color:#a3a3a3;">${(fh.affected_resources ?? []).join(", ")}</td>
-                <td style="padding:8px;border-bottom:1px solid #262626;text-align:right;color:#fbbf24;">${minsLeft !== null ? `${minsLeft}m left (flip [!] or [0])` : "Pending"}</td>
-              </tr>`;
-            }).join("")}
+            ${familyTableRows.join("")}
           </tbody>
         </table>`;
 
@@ -271,7 +314,7 @@ serve(async (req) => {
           <thead>
             <tr style="border-bottom:1px solid #713f12;color:#fcd34d;text-align:left;">
               <th style="padding:8px;">Booking / Entity</th>
-              <th style="padding:8px;">Span (Call &rarr; Wrap)</th>
+              <th style="padding:8px;">Span [Call &rarr; Wrap]</th>
               <th style="padding:8px;">+6h Meal Cutoff</th>
               <th style="padding:8px;text-align:right;">Grace / Policy</th>
             </tr>
@@ -329,50 +372,34 @@ serve(async (req) => {
       <tbody>${scheduleRows}</tbody>
     </table>
 
-    <h3 style="font-size:14px;letter-spacing:1px;text-transform:uppercase;color:#a3a3a3;margin-bottom:10px;">2. Unreviewed [?] Family Calendar Holds (Shoot-Aware Queue)</h3>
+    <h3 style="font-size:14px;letter-spacing:1px;text-transform:uppercase;color:#a3a3a3;margin-bottom:10px;">2. Unreviewed [?] Family Calendar Holds [Shoot-Aware Queue]</h3>
     ${familyRows}
 
     <h3 style="font-size:14px;letter-spacing:1px;text-transform:uppercase;color:#a3a3a3;margin-bottom:10px;">3. Delinquencies &amp; Active Stripe Disputes</h3>
     ${riskRows}
 
-    <h3 style="font-size:14px;letter-spacing:1px;text-transform:uppercase;color:#a3a3a3;margin-bottom:10px;">4. Open Operational Readiness Commitments</h3>
-    ${commitmentRows}
+    
 
-    <h3 style="font-size:14px;letter-spacing:1px;text-transform:uppercase;color:#fcd34d;margin-bottom:10px;">5. Clause 3A Meal-Break Contingencies (&gt;5h Call-to-Wrap)</h3>
+    <h3 style="font-size:14px;letter-spacing:1px;text-transform:uppercase;color:#fcd34d;margin-bottom:10px;">4. Clause 3A Meal-Break Contingencies [&gt;5h Call-to-Wrap]</h3>
     ${mealContingencyRows}
   </div>
 </body>
 </html>`;
 
-    const accessToken = await getGoogleAccessToken();
-    const senderEmail = Deno.env.get("BOOKING_SENDER_EMAIL") || "booking@charlesnnamdi.com";
     const founderEmail = Deno.env.get("FOUNDER_ALERT_EMAIL") || "dm@charlesnnamdi.com";
     const subject = isRedLight
-      ? `[RED LIGHT — DO NOT DISPATCH] 03:00 AM ${tzShort} Morning Digest (${redLightBookings.length} Unsettled)`
-      : `[GREEN LIGHT] 03:00 AM ${tzShort} Morning Digest & [?] Hold Queue (${(familyQueue ?? []).length} Pending)`;
-    const encodedSubject = `=?UTF-8?B?${btoa(unescape(encodeURIComponent(subject)))}?=`;
+      ? `[RED LIGHT \u2014 DO NOT DISPATCH] 03:00 AM ${tzShort} Morning Digest [${redLightBookings.length} Unsettled]`
+      : `[GREEN LIGHT] 03:00 AM ${tzShort} Morning Digest & [?] Hold Queue [${(familyQueue ?? []).length} Pending]`;
 
-    const rawMime = [
-      `From: "Nnamdi Media Operations" <${senderEmail}>`,
-      `To: ${founderEmail}`,
-      `Subject: ${encodedSubject}`,
-      "MIME-Version: 1.0",
-      'Content-Type: text/html; charset="UTF-8"',
-      "",
+    const mailRes = await sendBrandEmail({
+      brand: "nmc",
+      category: "morning_digest",
+      to: founderEmail,
+      subject,
       html,
-    ].join("\r\n");
-
-    const sendRes = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ raw: toBase64Url(rawMime) }),
     });
-
-    if (!sendRes.ok) {
-      throw new Error(`Gmail digest send failed: ${await sendRes.text()}`);
+    if (!mailRes.ok) {
+      throw new Error(`Morning digest send failed: ${mailRes.error || "unknown error"}`);
     }
 
     return new Response(

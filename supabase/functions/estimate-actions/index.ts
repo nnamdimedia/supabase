@@ -1,35 +1,45 @@
 import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import Stripe from "https://esm.sh/stripe@17.3.0?target=deno";
+import { getStripeForBrand } from "../_shared/stripe.ts";
 import { buildCorsHeaders } from "../_shared/cors.ts";
-import { getGoogleAccessToken, toBase64Url } from "../_shared/google-auth.ts";
+import { sendBrandEmail, type BrandKey } from "../_shared/mailer.ts";
 
-async function sendEmail(to: string, subject: string, htmlBody: string) {
-  const accessToken = await getGoogleAccessToken();
-  const senderEmail = Deno.env.get("BOOKING_SENDER_EMAIL") || "booking@charlesnnamdi.com";
-  const encodedSubject = `=?UTF-8?B?${btoa(unescape(encodeURIComponent(subject)))}?=`;
+function formatDmyCaps(input: string | Date): string {
+  const dt = new Date(input);
+  const months = ["JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"];
+  return `${String(dt.getDate()).padStart(2, "0")} ${months[dt.getMonth()]} ${dt.getFullYear()}`;
+}
 
-  const rawMime = [
-    `From: "Nnamdi Media Group" <${senderEmail}>`,
-    `Reply-To: "Nnamdi Media Group" <${senderEmail}>`,
-    `To: ${to}`,
-    `Subject: ${encodedSubject}`,
-    "MIME-Version: 1.0",
-    'Content-Type: text/html; charset="UTF-8"',
-    "",
-    htmlBody,
-  ].join("\r\n");
+function addBusinessDays(start: Date, days: number): Date {
+  const d = new Date(start.getTime());
+  let added = 0;
+  while (added < days) {
+    d.setDate(d.getDate() + 1);
+    const dow = d.getDay();
+    if (dow !== 0 && dow !== 6) added++;
+  }
+  return d;
+}
 
-  const res = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ raw: toBase64Url(rawMime) }),
-  });
-
-  if (!res.ok) throw new Error(`Email dispatch failed: ${await res.text()}`);
+function computeTieredValidUntil(est: Record<string, unknown>, totalCents: number, netTermsDays: number): { iso: string; label: string } {
+  if (est.valid_until && !Number.isNaN(new Date(String(est.valid_until)).getTime())) {
+    const iso = new Date(String(est.valid_until)).toISOString();
+    return { iso, label: formatDmyCaps(iso) };
+  }
+  const now = new Date();
+  const shootMs = est.shoot_starts_at ? new Date(String(est.shoot_starts_at)).getTime() : NaN;
+  const isShortNotice = !Number.isNaN(shootMs) && (shootMs - now.getTime()) <= 7 * 86_400_000;
+  const isStage = String(est.brand || "").toLowerCase().includes("nfinity");
+  if (isShortNotice || isStage) {
+    const iso = new Date(now.getTime() + 72 * 3_600_000).toISOString();
+    return { iso, label: `${formatDmyCaps(iso)} [72 Hours]` };
+  }
+  if (totalCents >= 1_000_000 || netTermsDays > 0) {
+    const iso = addBusinessDays(now, 10).toISOString();
+    return { iso, label: `${formatDmyCaps(iso)} [Ten (10) Business Days]` };
+  }
+  const iso = addBusinessDays(now, 5).toISOString();
+  return { iso, label: `${formatDmyCaps(iso)} [Five (5) Business Days]` };
 }
 
 serve(async (req) => {
@@ -140,27 +150,29 @@ serve(async (req) => {
       const shareUrl = `${baseOrigin}/estimate/${saved.public_token}`;
 
       if (body.send_now && saved.client_email) {
-        await sendEmail(
-          saved.client_email,
-          `Production Estimate & License Agreement — ${saved.project_title} (${saved.estimate_number} v${saved.revision_number})`,
-          `<div style="font-family:sans-serif;max-width:620px;color:#111;">
-            <p style="font-size:11px;letter-spacing:2px;text-transform:uppercase;color:#666;">${
-              saved.brand === "nfinity" ? "NFINITY STUDIOS" : "NNAMDI MEDIA GROUP"
-            }</p>
-            <h2 style="margin-top:4px;">${saved.project_title} (${saved.estimate_number} · Rev ${saved.revision_number})</h2>
-            <p>${saved.client_name}, your itemized production estimate and commercial usage license are ready for review and execution.</p>
+        const brandKey: BrandKey = saved.brand === "nfinity" ? "nfinity" : "nmc";
+        const isNs = brandKey === "nfinity";
+        const subject = isNs
+          ? `Stage 08 Reservation Estimate \u2014 ${saved.project_title} [${saved.estimate_number} \u00b7 v${saved.revision_number}]`
+          : `Production Estimate & License Agreement \u2014 ${saved.project_title} [${saved.estimate_number} \u00b7 v${saved.revision_number}]`;
+        await sendBrandEmail({
+          brand: brandKey,
+          category: "estimate_dispatch",
+          to: saved.client_email,
+          subject,
+          referenceCode: saved.estimate_number,
+          html: `<div style="font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;max-width:620px;color:#111;line-height:1.6;">
+            <p style="font-size:11px;letter-spacing:2px;text-transform:uppercase;color:#666;">${isNs ? "NFINITY STUDIOS, LLC" : "NNAMDI MEDIA CONSULTANTS, LLC"}</p>
+            <h2 style="margin-top:4px;">${saved.project_title} [${saved.estimate_number} &middot; Rev ${saved.revision_number}]</h2>
+            <p>${saved.client_name}, your itemized ${isNs ? "Stage 08 reservation estimate" : "production estimate and usage license"} is ready for review and execution.</p>
             <ul>
-              <li><strong>Total Estimate (USD):</strong> $${(saved.total_cents / 100).toLocaleString("en-US", { minimumFractionDigits: 2 })}</li>
-              <li><strong>${saved.net_terms_days > 0 ? `Terms: Net ${saved.net_terms_days}` : `Advance Retainer (${saved.retainer_percent}%):`}</strong> ${
-                saved.net_terms_days > 0
-                  ? "Invoiced upon signature"
-                  : `$${(saved.retainer_due_cents / 100).toLocaleString("en-US", { minimumFractionDigits: 2 })}`
-              }</li>
-              <li><strong>Valid Through:</strong> ${new Date(saved.valid_until).toLocaleDateString("en-US")} (15 Days)</li>
+              <li><strong>Total Investment [USD]:</strong> $${(saved.total_cents / 100).toLocaleString("en-US", { minimumFractionDigits: 2 })}</li>
+              <li><strong>${saved.net_terms_days > 0 ? `Terms: Net ${saved.net_terms_days}` : `Advance Retainer [${saved.retainer_percent}%]:`}</strong> ${saved.net_terms_days > 0 ? "Invoiced upon signature" : `$${(saved.retainer_due_cents / 100).toLocaleString("en-US", { minimumFractionDigits: 2 })}`}</li>
+              <li><strong>Valid Through:</strong> ${formatDmyCaps(saved.valid_until)}</li>
             </ul>
-            <p><a href="${shareUrl}" style="display:inline-block;background:#0B0B0D;color:#F6F5F0;padding:13px 22px;text-decoration:none;font-weight:600;">Review, Sign &amp; Execute Estimate →</a></p>
-          </div>`
-        );
+            <p><a href="${shareUrl}" style="display:inline-block;background:#0B0B0D;color:#F6F5F0;padding:13px 22px;text-decoration:none;font-weight:600;">Review, Sign &amp; Execute Estimate &rarr;</a></p>
+          </div>`,
+        });
       }
 
       return new Response(
@@ -185,6 +197,7 @@ serve(async (req) => {
         .single();
 
       if (fetchErr || !est) throw new Error("Estimate not found.");
+      if (est.valid_until && new Date(est.valid_until).getTime() < Date.now() && est.status !== "accepted") { await supabase.from("estimates").update({ status: "expired", updated_at: new Date().toISOString() }).eq("id", est.id); throw new Error(`This estimate expired on ${formatDmyCaps(est.valid_until)}. Request an updated revision.`); }
       if (est.status === "superseded" || est.status === "expired") {
         throw new Error(`This estimate revision is ${est.status}. Request the active link.`);
       }
@@ -219,9 +232,7 @@ serve(async (req) => {
         })
         .eq("id", est.id);
 
-      const stripe = new Stripe(Deno.env.get("STRIPE_SECRET_KEY")!, {
-        apiVersion: "2024-06-20",
-      });
+      const stripe = getStripeForBrand(est.brand);
 
       const customer = await stripe.customers.create({
         email: est.client_email,

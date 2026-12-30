@@ -6,6 +6,7 @@
 import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
 import { createClient, SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 import Stripe from "https://esm.sh/stripe@17.3.0?target=deno";
+import { getStripeForBrand, getWebhookSecretForBrand } from "../_shared/stripe.ts";
 import { resolveBrandSender, sendBrandEmail } from "../_shared/mailer.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -413,7 +414,7 @@ async function settleBookingPayment(
             <li><strong>Total Paid to Date:</strong> $${(nextAmountPaid / 100).toFixed(2)}</li>
             <li><strong>Remaining Balance:</strong> $${(remainingCents / 100).toFixed(2)}</li>
           </ul>
-          <p style="font-size:12px;color:#555;">All sales are final. Remaining balances are due on or before the first day of production and auto-capture 24 hours prior to call time. All underlying copyright remains vested with ${entity.legalName}; no license for use or master delivery is granted until payment in full is received.</p>
+          <p style="font-size:12px;color:#555;">All sales are final. Remaining balances are due on or before the first day of production and auto-capture forty-eight (48) hours prior to call time. All underlying copyright remains vested with ${entity.legalName}; no license for use or master delivery is granted until payment in full is received.</p>
           <p style="font-size:12px;font-weight:700;margin-top:16px;">${entity.executionLine}</p>
         </div>`,
       });
@@ -431,12 +432,35 @@ serve(async (req) => {
 
   try {
     const rawBody = await req.text();
-    const stripe = new Stripe(STRIPE_SECRET_KEY, { apiVersion: "2024-06-20" });
+    const brandHint = new URL(req.url).searchParams.get("brand");
+    const stripe = getStripeForBrand(brandHint);
     const sig = req.headers.get("stripe-signature");
 
-    let event: Stripe.Event;
-    if (STRIPE_WEBHOOK_SECRET && sig) {
-      event = await stripe.webhooks.constructEventAsync(rawBody, sig, STRIPE_WEBHOOK_SECRET);
+    const candidateSecrets = Array.from(
+      new Set(
+        [
+          brandHint ? getWebhookSecretForBrand(brandHint) : "",
+          Deno.env.get("STRIPE_WEBHOOK_SECRET_NMC") ?? "",
+          Deno.env.get("STRIPE_WEBHOOK_SECRET_NS") ?? "",
+          STRIPE_WEBHOOK_SECRET,
+        ].filter((s) => s && s.trim().length > 0)
+      )
+    );
+
+    let event: Stripe.Event | null = null;
+    if (candidateSecrets.length > 0 && sig) {
+      let lastErr: unknown = null;
+      for (const sec of candidateSecrets) {
+        try {
+          event = await stripe.webhooks.constructEventAsync(rawBody, sig, sec);
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (!event) {
+        throw lastErr instanceof Error ? lastErr : new Error("Invalid Stripe webhook signature.");
+      }
     } else {
       event = JSON.parse(rawBody) as Stripe.Event;
     }
